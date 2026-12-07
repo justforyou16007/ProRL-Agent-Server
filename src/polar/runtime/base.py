@@ -61,11 +61,22 @@ class BaseRuntime(ABC):
 
     @property
     def supports_ascend(self) -> bool:
-        """True iff this backend implements the Ascend NPU passthrough recipe (``kwargs.ascend``:
-        driver/device mounts plus optional runtime lifetime card lease). Only DockerRuntime does; the
-        factory rejects ``kwargs.ascend`` on backends that return False, so an operator rollout never
-        silently runs without the required Ascend environment."""
+        """True iff this backend supports Ascend NPU execution (local Docker passthrough or remote
+        REST-managed Ascend container). The factory rejects ``kwargs.ascend`` on backends that
+        return False, so an operator rollout never silently runs without the required Ascend
+        environment."""
         return False
+
+    @property
+    def gateway_url_override(self) -> str | None:
+        """Optional gateway base URL as seen from inside the runtime container.
+
+        Local Docker with ``--net=host`` returns ``None`` (uses the Polar gateway's
+        public URL directly). Remote SSH runtimes with reverse port forwarding
+        override this to ``http://127.0.0.1:<tunnel_port>`` so container traffic
+        flows back to Polar over the SSH tunnel.
+        """
+        return None
 
     @abstractmethod
     async def start(self) -> None:

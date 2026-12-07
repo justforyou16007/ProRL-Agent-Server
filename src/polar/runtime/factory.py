@@ -9,10 +9,12 @@ from polar.runtime.apptainer import ApptainerRuntime
 from polar.runtime.base import BaseRuntime
 from polar.runtime.docker import DockerRuntime
 from polar.runtime.models import RuntimeSpec
+from polar.runtime.remote_ssh import RemoteSshRuntime
 
 _BUILTIN_BACKENDS: dict[str, type[BaseRuntime]] = {
     "docker": DockerRuntime,
     "apptainer": ApptainerRuntime,
+    "remote_ssh": RemoteSshRuntime,
 }
 
 

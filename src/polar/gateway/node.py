@@ -1750,12 +1750,17 @@ class GatewayNodeManager:
             agent_log_dir = runtime.runtime_agent_log_dir
             runtime_env = dict(runtime.spec.env)
         agent_env = dict(request.agent.env) if include_agent_env else {}
+        effective_gateway_url = (
+            runtime.gateway_url_override
+            if runtime is not None and runtime.gateway_url_override
+            else self.gateway_url
+        ).rstrip("/")
         return {
-            "ANTHROPIC_BASE_URL": self.gateway_url,
+            "ANTHROPIC_BASE_URL": effective_gateway_url,
             "ANTHROPIC_API_KEY": request.session_id,
-            "OPENAI_BASE_URL": f"{self.gateway_url.rstrip('/')}/v1",
+            "OPENAI_BASE_URL": f"{effective_gateway_url}/v1",
             "OPENAI_API_KEY": request.session_id,
-            "GOOGLE_API_URL": self.gateway_url,
+            "GOOGLE_API_URL": effective_gateway_url,
             "GOOGLE_API_KEY": request.session_id,
             "SESSION_ID": request.session_id,
             "TASK_ID": request.task_id,

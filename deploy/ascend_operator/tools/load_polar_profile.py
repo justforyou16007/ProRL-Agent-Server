@@ -313,13 +313,38 @@ def main() -> int:
         task_assets_dir=task_assets_dir,
         only_project_skills=only_project_skills,
     )
+    runtime_backend = str(runtime.get("backend") or "docker").strip().lower()
+    if runtime_backend == "remote_ssh":
+        # 远端容器无法使用宿主机 bind mount，改为启动后通过 SSH 同步这些目录到容器内。
+        sync_dirs = [
+            {"source": vol.split(":")[0], "target": vol.split(":")[1]}
+            for vol in volumes
+            if len(vol.split(":")) >= 2
+        ]
+        # 允许 profile 在 operator.runtime.sync_dirs 额外覆盖/追加
+        if runtime.get("sync_dirs"):
+            sync_dirs = list(runtime.get("sync_dirs"))
+        ssh_cfg = dict(_mapping(runtime.get("ssh")))
+        ssh_cfg.setdefault("gateway_target_host", "127.0.0.1")
+        ssh_cfg.setdefault("gateway_target_port", gateway_port)
+        runtime_kwargs: dict = {
+            "rest_api": dict(_mapping(runtime.get("rest_api"))),
+            "ssh": ssh_cfg,
+            "gateway_url": gateway_url,
+            "sync_dirs": sync_dirs,
+        }
+    else:
+        runtime_kwargs = {
+            "ascend": {"pool": npu_pool, "lock_dir": npu_lock_dir, "lease_at_start": False},
+            "volumes": volumes,
+        }
     runtime_spec = {
-        "backend": "docker",
+        "backend": runtime_backend,
         "image": str(runtime.get("image", "sandbox:v1")),
         "network": str(runtime.get("network", "host")),
         "workdir": workdir,
         "env": runtime_env,
-        "kwargs": {"ascend": {"pool": npu_pool, "lock_dir": npu_lock_dir, "lease_at_start": False}, "volumes": volumes},
+        "kwargs": runtime_kwargs,
         "prepare": prepare,
         "eval_prepare": eval_prepare,
     }
