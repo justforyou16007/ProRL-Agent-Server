@@ -11,7 +11,7 @@ import pytest
 
 from polar.runtime.factory import create_runtime
 from polar.runtime.models import ExecResult, RuntimeSpec
-from polar.runtime.remote_ssh import RemoteSshRuntime, SshRuntimeConfig
+from polar.runtime.remote_ssh import RemoteSshRuntime
 from polar.runtime.rest_client import (
     RestApiConfig,
     RestContainerLifecycleClient,
@@ -19,39 +19,80 @@ from polar.runtime.rest_client import (
 )
 
 
-def _make_mock_transport(status_sequence: list[str]) -> tuple[httpx.MockTransport, list[tuple[str, str]]]:
+def _make_mock_transport(
+    containers: dict[str, dict[str, list[object]]],
+) -> tuple[httpx.MockTransport, list[tuple[str, str]]]:
+    """Build a stateful mock transport simulating async create/stop/delete polling.
+
+    Each container entry in ``containers`` maps phase name (``start``, ``stop``,
+    ``delete``) to a sequence of status strings or HTTP status codes (e.g. 404).
+    """
     calls: list[tuple[str, str]] = []
-    poll_idx = {"i": 0}
+    created_ids = list(containers.keys())
+    create_idx = {"i": 0}
+    phase: dict[str, str] = {}
+    phase_idx: dict[tuple[str, str], int] = {}
+
+    def _next_status(cid: str) -> httpx.Response:
+        cur_phase = phase.get(cid, "start")
+        seq = containers[cid][cur_phase]
+        key = (cid, cur_phase)
+        idx = min(phase_idx.get(key, 0), len(seq) - 1)
+        phase_idx[key] = idx + 1
+        item = seq[idx]
+        if item == 404:
+            return httpx.Response(404, json={"error": "not found"})
+        if isinstance(item, int):
+            return httpx.Response(item, json={"error": f"http {item}"})
+        return httpx.Response(200, json={"status": str(item)})
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, request.url.path))
-        if request.method == "POST" and request.url.path == "/api/v1/containers":
-            return httpx.Response(200, json={"container_id": "ctr-123"})
-        if request.method == "GET" and request.url.path == "/api/v1/containers/ctr-123/status":
-            idx = min(poll_idx["i"], len(status_sequence) - 1)
-            poll_idx["i"] += 1
-            return httpx.Response(200, json={"status": status_sequence[idx]})
-        if request.method == "GET" and request.url.path == "/api/v1/containers/ctr-123/ssh":
-            return httpx.Response(
-                200,
-                json={"data": {"ssh": {"host": "10.20.30.40", "port": 2222, "user": "root"}}},
-            )
-        if request.method == "POST" and request.url.path == "/api/v1/containers/ctr-123/stop":
-            return httpx.Response(200, json={"ok": True})
-        if request.method == "DELETE" and request.url.path == "/api/v1/containers/ctr-123":
-            return httpx.Response(200, json={"ok": True})
+        path = request.url.path
+        if request.method == "POST" and path == "/api/v1/containers":
+            cid = created_ids[create_idx["i"]]
+            create_idx["i"] += 1
+            phase[cid] = "start"
+            return httpx.Response(200, json={"container_id": cid})
+        for cid in created_ids:
+            if request.method == "GET" and path == f"/api/v1/containers/{cid}/status":
+                return _next_status(cid)
+            if request.method == "GET" and path == f"/api/v1/containers/{cid}/ssh":
+                return httpx.Response(
+                    200,
+                    json={"data": {"ssh": {"host": "10.20.30.40", "port": 2222, "user": "root"}}},
+                )
+            if request.method == "POST" and path == f"/api/v1/containers/{cid}/stop":
+                phase[cid] = "stop"
+                return httpx.Response(202, json={"accepted": True})
+            if request.method == "DELETE" and path == f"/api/v1/containers/{cid}":
+                phase[cid] = "delete"
+                return httpx.Response(202, json={"accepted": True})
         return httpx.Response(404, json={"error": "not found"})
 
     return httpx.MockTransport(handler), calls
 
 
-def test_rest_client_async_three_step_lifecycle():
-    transport, calls = _make_mock_transport(["pending", "starting", "running"])
+def test_rest_client_async_lifecycle_polls_create_stop_delete():
+    transport, calls = _make_mock_transport(
+        {
+            "ctr-123": {
+                "start": ["pending", 502, "starting", "running"],
+                "stop": ["stopping", "stopped"],
+                "delete": ["deleting", 404],
+            }
+        }
+    )
     cfg = RestApiConfig(
         base_url="http://mock-container-api.local",
         auth_token="secret-token",
-        poll_interval_sec=0.01,
+        poll_interval_sec=0.001,
         start_timeout_sec=5.0,
+        stop_timeout_sec=5.0,
+        delete_timeout_sec=5.0,
+        wait_for_stop=True,
+        wait_for_delete=True,
+        max_consecutive_poll_errors=3,
     )
     client = RestContainerLifecycleClient(cfg, transport=transport)
 
@@ -76,17 +117,24 @@ def test_rest_client_async_three_step_lifecycle():
         ("GET", "/api/v1/containers/ctr-123/status"),
         ("GET", "/api/v1/containers/ctr-123/status"),
         ("GET", "/api/v1/containers/ctr-123/status"),
+        ("GET", "/api/v1/containers/ctr-123/status"),
         ("GET", "/api/v1/containers/ctr-123/ssh"),
         ("POST", "/api/v1/containers/ctr-123/stop"),
+        ("GET", "/api/v1/containers/ctr-123/status"),
+        ("GET", "/api/v1/containers/ctr-123/status"),
         ("DELETE", "/api/v1/containers/ctr-123"),
+        ("GET", "/api/v1/containers/ctr-123/status"),
+        ("GET", "/api/v1/containers/ctr-123/status"),
     ]
 
 
 def test_rest_client_wait_fails_on_failed_status():
-    transport, _ = _make_mock_transport(["pending", "failed"])
+    transport, _ = _make_mock_transport(
+        {"ctr-123": {"start": ["pending", "failed"], "stop": ["stopped"], "delete": [404]}}
+    )
     cfg = RestApiConfig(
         base_url="http://mock-container-api.local",
-        poll_interval_sec=0.01,
+        poll_interval_sec=0.001,
         start_timeout_sec=5.0,
     )
     client = RestContainerLifecycleClient(cfg, transport=transport)
@@ -131,10 +179,23 @@ def test_remote_ssh_runtime_factory_and_tunnel_commands(tmp_path: Path):
     assert "cd /tmp" in exec_cmd[-1]
 
 
-def test_remote_ssh_runtime_start_and_stop_lifecycle(tmp_path: Path):
+def test_remote_ssh_runtime_recreates_on_failed_start_and_cleans_up(tmp_path: Path):
     pem = tmp_path / "sandbox.pem"
     pem.write_text("DUMMY PEM", encoding="utf-8")
-    transport, calls = _make_mock_transport(["starting", "running"])
+    transport, calls = _make_mock_transport(
+        {
+            "ctr-bad": {
+                "start": ["pending", "failed"],
+                "stop": ["stopped"],
+                "delete": ["deleting", 404],
+            },
+            "ctr-good": {
+                "start": ["pending", "running"],
+                "stop": ["stopping", "stopped"],
+                "delete": ["deleting", "deleted"],
+            },
+        }
+    )
 
     spec = RuntimeSpec(
         backend="remote_ssh",
@@ -144,7 +205,9 @@ def test_remote_ssh_runtime_start_and_stop_lifecycle(tmp_path: Path):
             "gateway_url": "http://127.0.0.1:8200",
             "rest_api": {
                 "base_url": "http://mock-api.local",
-                "poll_interval_sec": 0.01,
+                "poll_interval_sec": 0.001,
+                "create_max_attempts": 2,
+                "create_retry_backoff_sec": 0.0,
             },
             "ssh": {
                 "pem_path": str(pem),
@@ -167,14 +230,17 @@ def test_remote_ssh_runtime_start_and_stop_lifecycle(tmp_path: Path):
             patch.object(rt, "exec", new=AsyncMock(return_value=ExecResult(return_code=0))) as mock_exec,
         ):
             await rt.start()
-            assert rt.runtime_id == "ctr-123"
+            assert rt.runtime_id == "ctr-good"
             mock_ready.assert_awaited_once()
             mock_tunnel.assert_awaited_once()
             mock_exec.assert_awaited_once()
         await rt.stop()
 
     asyncio.run(scenario())
-    assert ("POST", "/api/v1/containers") in calls
-    assert ("GET", "/api/v1/containers/ctr-123/ssh") in calls
-    assert ("POST", "/api/v1/containers/ctr-123/stop") in calls
-    assert ("DELETE", "/api/v1/containers/ctr-123") in calls
+    # First failed container was stopped and deleted before recreating ctr-good
+    assert ("POST", "/api/v1/containers/ctr-bad/stop") in calls
+    assert ("DELETE", "/api/v1/containers/ctr-bad") in calls
+    # Second container ran and was cleanly stopped and deleted on rt.stop()
+    assert ("GET", "/api/v1/containers/ctr-good/ssh") in calls
+    assert ("POST", "/api/v1/containers/ctr-good/stop") in calls
+    assert ("DELETE", "/api/v1/containers/ctr-good") in calls

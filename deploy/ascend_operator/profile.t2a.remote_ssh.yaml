@@ -82,10 +82,23 @@ operator:
       delete_path: "/api/v1/containers/{container_id}"
       delete_method: "DELETE"
       request_timeout_sec: 30.0
-      poll_interval_sec: 2.0
-      start_timeout_sec: 300.0
+      # 创建/停止/删除均为异步操作（可能耗时 5-10 分钟），通过状态轮询确认完成
+      poll_interval_sec: 5.0
+      start_timeout_sec: 900.0
+      stop_timeout_sec: 600.0
+      delete_timeout_sec: 600.0
+      wait_for_stop: true
+      wait_for_delete: true
+      # 创建/启动失败（含状态失败、超时或 SSH 初始化失败）时清理旧容器并重建
+      create_max_attempts: 3
+      create_retry_backoff_sec: 10.0
+      max_consecutive_poll_errors: 5
       running_statuses: ["running", "ready", "started"]
       failed_statuses: ["failed", "error", "exited", "stopped", "deleted"]
+      stopped_statuses: ["stopped", "exited", "terminated", "deleted"]
+      stop_failed_statuses: ["failed", "error"]
+      deleted_statuses: ["deleted", "removed", "not_found"]
+      delete_failed_statuses: ["failed", "error"]
       create_extra_payload: {}
     # Polar <--- ssh + pem + 反向端口转发 ---> 沙箱容器
     ssh:

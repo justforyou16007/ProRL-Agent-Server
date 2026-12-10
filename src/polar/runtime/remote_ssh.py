@@ -84,33 +84,44 @@ class SshRuntimeConfig:
         pem_path = str(data.get("pem_path") or "").strip()
         if not pem_path:
             raise ValueError("remote_ssh runtime requires kwargs.ssh.pem_path")
+        defaults = cls(pem_path=pem_path)
         pub_raw = data.get("public_key_path")
         extra = data.get("extra_ssh_options") or ()
         return cls(
             pem_path=pem_path,
-            user=str(data.get("user") or cls.user).strip() or cls.user,
+            user=str(data.get("user") or defaults.user).strip() or defaults.user,
             public_key_path=str(pub_raw).strip() if pub_raw else None,
             strict_host_key_checking=str(
-                data.get("strict_host_key_checking") or cls.strict_host_key_checking
+                data.get("strict_host_key_checking") or defaults.strict_host_key_checking
             ),
-            connect_timeout_sec=int(data.get("connect_timeout_sec", cls.connect_timeout_sec)),
-            ssh_ready_timeout_sec=float(data.get("ssh_ready_timeout_sec", cls.ssh_ready_timeout_sec)),
-            ssh_ready_interval_sec=float(data.get("ssh_ready_interval_sec", cls.ssh_ready_interval_sec)),
+            connect_timeout_sec=int(
+                data.get("connect_timeout_sec", defaults.connect_timeout_sec)
+            ),
+            ssh_ready_timeout_sec=float(
+                data.get("ssh_ready_timeout_sec", defaults.ssh_ready_timeout_sec)
+            ),
+            ssh_ready_interval_sec=float(
+                data.get("ssh_ready_interval_sec", defaults.ssh_ready_interval_sec)
+            ),
             server_alive_interval_sec=int(
-                data.get("server_alive_interval_sec", cls.server_alive_interval_sec)
+                data.get("server_alive_interval_sec", defaults.server_alive_interval_sec)
             ),
             server_alive_count_max=int(
-                data.get("server_alive_count_max", cls.server_alive_count_max)
+                data.get("server_alive_count_max", defaults.server_alive_count_max)
             ),
             reverse_tunnel_enabled=bool(
-                data.get("reverse_tunnel_enabled", cls.reverse_tunnel_enabled)
+                data.get("reverse_tunnel_enabled", defaults.reverse_tunnel_enabled)
             ),
-            tunnel_remote_port=int(data.get("tunnel_remote_port", cls.tunnel_remote_port)),
+            tunnel_remote_port=int(
+                data.get("tunnel_remote_port", defaults.tunnel_remote_port)
+            ),
             gateway_target_host=str(
-                data.get("gateway_target_host") or cls.gateway_target_host
+                data.get("gateway_target_host") or defaults.gateway_target_host
             ).strip()
-            or cls.gateway_target_host,
-            gateway_target_port=int(data.get("gateway_target_port", cls.gateway_target_port)),
+            or defaults.gateway_target_host,
+            gateway_target_port=int(
+                data.get("gateway_target_port", defaults.gateway_target_port)
+            ),
             extra_ssh_options=tuple(str(item) for item in extra if str(item).strip()),
         )
 
@@ -375,70 +386,9 @@ class RemoteSshRuntime(BaseRuntime):
                 f"{result.stderr}"
             )
 
-    async def start(self) -> None:
-        if self._destroyed:
-            raise RuntimeError("remote_ssh runtime was already destroyed")
-
-        self._validate_pem_file()
-        ssh_public_key = self._load_ssh_public_key()
-
-        try:
-            # Step 1: async container creation via RESTful API
-            t0 = _time_module.monotonic()
-            self._container_id = await self._rest_client.create_container(
-                name=self._container_name,
-                image=self.spec.image,
-                env=dict(self.spec.env),
-                cpus=self.spec.cpus,
-                memory_mb=self.spec.memory_mb,
-                gpus=self.spec.gpus,
-                workdir=self.spec.workdir,
-                ssh_public_key=ssh_public_key,
-                metadata={"session_id": self.session_id, "runtime_name": self._container_name},
-            )
-            self.rest_create_ms = (_time_module.monotonic() - t0) * 1000.0
-
-            # Step 2: poll status until container is running
-            t1 = _time_module.monotonic()
-            await self._rest_client.wait_until_running(self._container_id)
-            self.rest_wait_ms = (_time_module.monotonic() - t1) * 1000.0
-
-            # Step 3: query SSH connection info
-            t2 = _time_module.monotonic()
-            self._endpoint = await self._rest_client.get_container_ssh_info(
-                self._container_id,
-                default_user=self._ssh_config.user,
-            )
-            self.rest_ssh_info_ms = (_time_module.monotonic() - t2) * 1000.0
-
-            # Step 4: verify SSH reachability, establish reverse tunnel, init dirs
-            await self._wait_for_ssh_ready(self._endpoint)
-            await self._start_reverse_tunnel(self._endpoint)
-            await self._ensure_remote_session_dirs()
-
-            # Step 5: sync read-only/runtime directories that local Docker used to bind-mount
-            for local_src, remote_dst in self._sync_dirs:
-                src_path = Path(local_src)
-                if src_path.is_dir():
-                    await self.upload_dir(str(src_path), remote_dst)
-                elif src_path.is_file():
-                    await self.upload_file(str(src_path), remote_dst)
-                else:
-                    logger.warning(
-                        "remote_ssh sync_dirs source missing, skipping: %s -> %s",
-                        local_src,
-                        remote_dst,
-                    )
-        except Exception:
-            await self.stop()
-            raise
-
-    async def stop(self) -> None:
-        if self._destroyed:
-            return
-        self._destroyed = True
+    async def _cleanup_container(self, container_id: str | None) -> None:
+        """Stop reverse tunnel and asynchronously stop + delete one remote container."""
         await self._stop_reverse_tunnel()
-        container_id = self._container_id
         if not container_id:
             return
 
@@ -448,7 +398,7 @@ class RemoteSshRuntime(BaseRuntime):
         except Exception:
             logger.warning("REST stop_container failed for %s", container_id, exc_info=True)
         finally:
-            self.rest_stop_ms = (_time_module.monotonic() - t0) * 1000.0
+            self.rest_stop_ms += (_time_module.monotonic() - t0) * 1000.0
 
         t1 = _time_module.monotonic()
         try:
@@ -456,7 +406,118 @@ class RemoteSshRuntime(BaseRuntime):
         except Exception:
             logger.warning("REST delete_container failed for %s", container_id, exc_info=True)
         finally:
-            self.rest_delete_ms = (_time_module.monotonic() - t1) * 1000.0
+            self.rest_delete_ms += (_time_module.monotonic() - t1) * 1000.0
+
+    async def start(self) -> None:
+        if self._destroyed:
+            raise RuntimeError("remote_ssh runtime was already destroyed")
+
+        self._validate_pem_file()
+        ssh_public_key = self._load_ssh_public_key()
+        max_attempts = max(1, int(self._rest_config.create_max_attempts))
+        backoff_sec = max(0.0, float(self._rest_config.create_retry_backoff_sec))
+        last_exc: Exception | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            if self._destroyed:
+                raise RuntimeError("remote_ssh runtime was destroyed during start")
+            attempt_name = (
+                self._container_name
+                if attempt == 1
+                else f"{self._container_name}-r{attempt}"
+            )
+            self._container_id = None
+            self._endpoint = None
+            try:
+                # Step 1: async container creation via RESTful API
+                t0 = _time_module.monotonic()
+                self._container_id = await self._rest_client.create_container(
+                    name=attempt_name,
+                    image=self.spec.image,
+                    env=dict(self.spec.env),
+                    cpus=self.spec.cpus,
+                    memory_mb=self.spec.memory_mb,
+                    gpus=self.spec.gpus,
+                    workdir=self.spec.workdir,
+                    ssh_public_key=ssh_public_key,
+                    metadata={
+                        "session_id": self.session_id,
+                        "runtime_name": attempt_name,
+                        "attempt": attempt,
+                    },
+                )
+                self.rest_create_ms += (_time_module.monotonic() - t0) * 1000.0
+
+                # Step 2: poll status until container is running (may take 5-10 min)
+                t1 = _time_module.monotonic()
+                await self._rest_client.wait_until_running(self._container_id)
+                self.rest_wait_ms += (_time_module.monotonic() - t1) * 1000.0
+
+                # Step 3: query SSH connection info
+                t2 = _time_module.monotonic()
+                self._endpoint = await self._rest_client.get_container_ssh_info(
+                    self._container_id,
+                    default_user=self._ssh_config.user,
+                )
+                self.rest_ssh_info_ms += (_time_module.monotonic() - t2) * 1000.0
+
+                # Step 4: verify SSH reachability, establish reverse tunnel, init dirs
+                await self._wait_for_ssh_ready(self._endpoint)
+                await self._start_reverse_tunnel(self._endpoint)
+                await self._ensure_remote_session_dirs()
+
+                # Step 5: sync read-only/runtime directories that local Docker used to bind-mount
+                for local_src, remote_dst in self._sync_dirs:
+                    src_path = Path(local_src)
+                    if src_path.is_dir():
+                        await self.upload_dir(str(src_path), remote_dst)
+                    elif src_path.is_file():
+                        await self.upload_file(str(src_path), remote_dst)
+                    else:
+                        logger.warning(
+                            "remote_ssh sync_dirs source missing, skipping: %s -> %s",
+                            local_src,
+                            remote_dst,
+                        )
+                return
+            except asyncio.CancelledError:
+                failed_id = self._container_id
+                self._container_id = None
+                self._endpoint = None
+                self._destroyed = True
+                await self._cleanup_container(failed_id)
+                raise
+            except Exception as exc:
+                last_exc = exc
+                failed_id = self._container_id
+                self._container_id = None
+                self._endpoint = None
+                logger.warning(
+                    "remote_ssh start attempt %d/%d failed (name=%s container_id=%s): %s",
+                    attempt,
+                    max_attempts,
+                    attempt_name,
+                    failed_id,
+                    exc,
+                )
+                await self._cleanup_container(failed_id)
+                if attempt < max_attempts and not self._destroyed:
+                    if backoff_sec > 0:
+                        await asyncio.sleep(backoff_sec)
+                else:
+                    self._destroyed = True
+                    raise RuntimeError(
+                        f"remote_ssh runtime failed to start after {max_attempts} attempt(s): {last_exc}"
+                    ) from last_exc
+
+    async def stop(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        container_id = self._container_id
+        self._container_id = None
+        self._endpoint = None
+        await self._cleanup_container(container_id)
 
     def _require_endpoint(self) -> SshEndpoint:
         if self._endpoint is None:
