@@ -227,12 +227,16 @@ def test_remote_ssh_runtime_recreates_on_failed_start_and_cleans_up(tmp_path: Pa
         with (
             patch.object(rt, "_wait_for_ssh_ready", new=AsyncMock()) as mock_ready,
             patch.object(rt, "_start_reverse_tunnel", new=AsyncMock()) as mock_tunnel,
-            patch.object(rt, "exec", new=AsyncMock(return_value=ExecResult(return_code=0))) as mock_exec,
+            patch.object(rt, "_start_tunnel_watchdog") as mock_watchdog,
+            patch.object(
+                rt, "_exec_direct", new=AsyncMock(return_value=ExecResult(return_code=0))
+            ) as mock_exec,
         ):
             await rt.start()
             assert rt.runtime_id == "ctr-good"
             mock_ready.assert_awaited_once()
             mock_tunnel.assert_awaited_once()
+            mock_watchdog.assert_called_once()
             mock_exec.assert_awaited_once()
         await rt.stop()
 
@@ -244,3 +248,142 @@ def test_remote_ssh_runtime_recreates_on_failed_start_and_cleans_up(tmp_path: Pa
     assert ("GET", "/api/v1/containers/ctr-good/ssh") in calls
     assert ("POST", "/api/v1/containers/ctr-good/stop") in calls
     assert ("DELETE", "/api/v1/containers/ctr-good") in calls
+
+
+def test_remote_ssh_exec_detached_recovers_from_ssh_disconnect(tmp_path: Path):
+    pem = tmp_path / "sandbox.pem"
+    pem.write_text("DUMMY PEM", encoding="utf-8")
+    transport, _ = _make_mock_transport(
+        {"ctr-1": {"start": ["running"], "stop": ["stopped"], "delete": [404]}}
+    )
+    spec = RuntimeSpec(
+        backend="remote_ssh",
+        image="ascendc-tilelang:v1",
+        workdir="/opt/workspace/agent_workdir",
+        kwargs={
+            "gateway_url": "http://127.0.0.1:8200",
+            "rest_api": {"base_url": "http://mock-api.local"},
+            "ssh": {
+                "pem_path": str(pem),
+                "exec_detached": True,
+                "ssh_retry_attempts": 3,
+                "ssh_retry_backoff_sec": 0.0,
+            },
+        },
+    )
+    client = RestContainerLifecycleClient(
+        RestApiConfig.from_dict(spec.kwargs["rest_api"]), transport=transport
+    )
+    rt = RemoteSshRuntime(spec, "sess-rec", tmp_path / "session", rest_client=client)
+    rt._container_id = "ctr-1"
+    rt._endpoint = SshEndpoint(host="10.20.30.40", port=2222, user="root")
+
+    wait_responses = iter(
+        [
+            (255, None, "Connection reset by peer"),
+            (0, "0\n", None),
+        ]
+    )
+
+    async def fake_local_cmd(*args, **kwargs):
+        return next(wait_responses)
+
+    async def scenario():
+        with (
+            patch.object(rt, "_run_ssh_stream", new=AsyncMock(return_value=(0, b"", b""))) as mock_stream,
+            patch.object(rt, "_run_local_command", new=AsyncMock(side_effect=fake_local_cmd)),
+            patch.object(rt, "_recover_ssh_connection", new=AsyncMock(return_value=rt._endpoint)) as mock_recover,
+            patch.object(
+                rt, "_fetch_remote_job_output", new=AsyncMock(return_value=("hello\n", None))
+            ) as mock_fetch,
+        ):
+            res = await rt.exec("echo hello")
+            assert res.return_code == 0
+            assert res.stdout == "hello\n"
+            mock_stream.assert_awaited_once()
+            mock_recover.assert_awaited_once()
+            mock_fetch.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_remote_ssh_stream_retries_on_rc_255_and_watchdog_reconnects(tmp_path: Path):
+    pem = tmp_path / "sandbox.pem"
+    pem.write_text("DUMMY PEM", encoding="utf-8")
+    transport, _ = _make_mock_transport(
+        {"ctr-1": {"start": ["running"], "stop": ["stopped"], "delete": [404]}}
+    )
+    spec = RuntimeSpec(
+        backend="remote_ssh",
+        image="ascendc-tilelang:v1",
+        workdir="/opt/workspace/agent_workdir",
+        kwargs={
+            "gateway_url": "http://127.0.0.1:8200",
+            "rest_api": {"base_url": "http://mock-api.local"},
+            "ssh": {
+                "pem_path": str(pem),
+                "ssh_retry_attempts": 3,
+                "ssh_retry_backoff_sec": 0.0,
+                "tunnel_reconnect_interval_sec": 0.01,
+                "tunnel_reconnect_max_backoff_sec": 0.02,
+            },
+        },
+    )
+    client = RestContainerLifecycleClient(
+        RestApiConfig.from_dict(spec.kwargs["rest_api"]), transport=transport
+    )
+    rt = RemoteSshRuntime(spec, "sess-stream", tmp_path / "session", rest_client=client)
+    rt._container_id = "ctr-1"
+    rt._endpoint = SshEndpoint(host="10.20.30.40", port=2222, user="root")
+
+    stream_calls = iter(
+        [
+            (255, b"", b"Broken pipe"),
+            (0, b"payload", b""),
+        ]
+    )
+
+    async def fake_stream_once(*args, **kwargs):
+        return next(stream_calls)
+
+    async def scenario():
+        with (
+            patch.object(rt, "_run_ssh_stream_once", new=AsyncMock(side_effect=fake_stream_once)),
+            patch.object(rt, "_recover_ssh_connection", new=AsyncMock(return_value=rt._endpoint)) as mock_recover,
+        ):
+            rc, out, _ = await rt._run_ssh_stream("tar -czf - .", retry_on_disconnect=True)
+            assert rc == 0 and out == b"payload"
+            mock_recover.assert_awaited_once()
+
+        # Verify watchdog restarts tunnel when the tunnel subprocess exits unexpectedly
+        restarted = asyncio.Event()
+
+        class FakeDeadProc:
+            returncode = None
+            async def wait(self):
+                self.returncode = 255
+                return 255
+
+        class FakeLiveProc:
+            returncode = None
+            async def wait(self):
+                await asyncio.sleep(60)
+                return 0
+            def terminate(self):
+                self.returncode = 0
+            def kill(self):
+                self.returncode = -9
+
+        async def fake_start_tunnel(endpoint):
+            rt._tunnel_process = FakeLiveProc()
+            restarted.set()
+
+        rt._tunnel_process = FakeDeadProc()
+        with patch.object(rt, "_start_reverse_tunnel", new=AsyncMock(side_effect=fake_start_tunnel)):
+            rt._start_tunnel_watchdog()
+            await asyncio.wait_for(restarted.wait(), timeout=2.0)
+            assert rt.tunnel_reconnect_count == 1
+            rt._destroyed = True
+            await rt._stop_reverse_tunnel()
+
+    asyncio.run(scenario())

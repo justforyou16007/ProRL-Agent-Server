@@ -110,8 +110,14 @@ operator:
       connect_timeout_sec: 15
       ssh_ready_timeout_sec: 120.0
       ssh_ready_interval_sec: 2.0
-      server_alive_interval_sec: 30
-      server_alive_count_max: 6
+      server_alive_interval_sec: 15
+      server_alive_count_max: 3
+      # SSH 断联恢复：文件传输/控制命令遇 rc=255 自动重连重试；exec 脱离终端后台运行，断联后重连重新接管不杀容器内 agent
+      ssh_retry_attempts: 5
+      ssh_retry_backoff_sec: 2.0
+      tunnel_reconnect_interval_sec: 2.0
+      tunnel_reconnect_max_backoff_sec: 15.0
+      exec_detached: true
       # 反向隧道：容器内 127.0.0.1:18100 -> Polar 主机 127.0.0.1:8200 (gateway) -> 直连训练侧 vLLM
       reverse_tunnel_enabled: true
       tunnel_remote_port: 18100
