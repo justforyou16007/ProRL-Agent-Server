@@ -327,9 +327,11 @@ def main() -> int:
         ssh_cfg = dict(_mapping(runtime.get("ssh")))
         ssh_cfg.setdefault("gateway_target_host", "127.0.0.1")
         ssh_cfg.setdefault("gateway_target_port", gateway_port)
+        fast_init_cfg = dict(_mapping(runtime.get("fast_init")))
         runtime_kwargs: dict = {
             "rest_api": dict(_mapping(runtime.get("rest_api"))),
             "ssh": ssh_cfg,
+            "fast_init": fast_init_cfg,
             "gateway_url": gateway_url,
             "sync_dirs": sync_dirs,
         }

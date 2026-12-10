@@ -55,6 +55,12 @@ from polar.runtime.base import (
     RUNTIME_SESSION_DIR,
 )
 from polar.runtime.models import ExecResult, RuntimeSpec
+from polar.runtime.pool import (
+    FastInitPoolConfig,
+    PooledContainerSlot,
+    RemoteSshContainerPool,
+    get_or_create_container_pool,
+)
 from polar.runtime.rest_client import (
     ContainerNotFoundError,
     RestApiConfig,
@@ -165,7 +171,7 @@ class SshRuntimeConfig:
 
 
 class RemoteSshRuntime(BaseRuntime):
-    """Per-session container managed via RESTful API and driven over SSH + PEM."""
+    """Per-session container managed via RESTful API (or fast_init pool) over SSH + PEM."""
 
     def __init__(
         self,
@@ -174,12 +180,18 @@ class RemoteSshRuntime(BaseRuntime):
         session_dir: Path,
         *,
         rest_client: RestContainerLifecycleClient | None = None,
+        container_pool: RemoteSshContainerPool | None = None,
     ) -> None:
         super().__init__(spec, session_id, session_dir)
         safe_name = session_id.replace("/", "-")[:55]
         self._container_name = f"polar-{safe_name}"
         self._container_id: str | None = None
         self._endpoint: SshEndpoint | None = None
+        self._pem_path_override: str | None = None
+        self._pool_slot: PooledContainerSlot | None = None
+        self._pool_override: RemoteSshContainerPool | None = container_pool
+        self._active_pool: RemoteSshContainerPool | None = None
+        self._slot_unhealthy: bool = False
         self._tunnel_process: asyncio.subprocess.Process | None = None
         self._tunnel_watchdog_task: asyncio.Task[None] | None = None
         self._recovery_lock = asyncio.Lock()
@@ -187,6 +199,7 @@ class RemoteSshRuntime(BaseRuntime):
 
         self._rest_config = RestApiConfig.from_dict(spec.kwargs.get("rest_api"))
         self._ssh_config = SshRuntimeConfig.from_dict(spec.kwargs.get("ssh"))
+        self._fast_init_config = FastInitPoolConfig.from_dict(spec.kwargs.get("fast_init"))
         self._rest_client = rest_client or RestContainerLifecycleClient(self._rest_config)
         self._sync_dirs: list[tuple[str, str]] = self._parse_sync_dirs(
             spec.kwargs.get("sync_dirs")
@@ -278,14 +291,17 @@ class RemoteSshRuntime(BaseRuntime):
             raise FileNotFoundError(f"ssh public key file not found: {path}")
         return path.read_text(encoding="utf-8").strip()
 
-    def _validate_pem_file(self) -> Path:
-        pem = Path(self._ssh_config.pem_path).expanduser()
+    def _validate_pem_file(self, pem_override: str | None = None) -> Path:
+        raw_pem = pem_override or self._pem_path_override or self._ssh_config.pem_path
+        pem = Path(raw_pem).expanduser()
         if not pem.is_file():
             raise FileNotFoundError(f"SSH PEM private key not found: {pem}")
         return pem
 
-    def _base_ssh_args(self, endpoint: SshEndpoint) -> list[str]:
-        pem = self._validate_pem_file()
+    def _base_ssh_args(
+        self, endpoint: SshEndpoint, *, pem_override: str | None = None
+    ) -> list[str]:
+        pem = self._validate_pem_file(pem_override)
         args = [
             "ssh",
             "-i",
@@ -431,14 +447,22 @@ class RemoteSshRuntime(BaseRuntime):
                 )
             await asyncio.sleep(min(self._ssh_config.ssh_ready_interval_sec, remaining))
 
+    def _is_rest_managed(self) -> bool:
+        if self._pool_slot is not None:
+            return self._pool_slot.managed_by_rest
+        return True
+
     async def _assert_container_alive(self) -> None:
         """Fail fast if REST reports the remote container has died or disappeared."""
+        if not self._is_rest_managed():
+            return
         container_id = self._container_id
         if not container_id:
             return
         try:
             status, detail = await self._rest_client.get_container_status(container_id)
         except ContainerNotFoundError as exc:
+            self._slot_unhealthy = True
             raise RuntimeError(
                 f"remote container {container_id} no longer exists (404)"
             ) from exc
@@ -451,6 +475,7 @@ class RemoteSshRuntime(BaseRuntime):
             )
             return
         if status in self._rest_config.failed_statuses:
+            self._slot_unhealthy = True
             raise RuntimeError(
                 f"remote container {container_id} is no longer running (status={status!r}"
                 + (f", {detail}" if detail else "")
@@ -459,6 +484,8 @@ class RemoteSshRuntime(BaseRuntime):
 
     async def _refresh_ssh_endpoint(self) -> SshEndpoint:
         """Query REST for potentially updated SSH host/port after a disconnect."""
+        if not self._is_rest_managed():
+            return self._require_endpoint()
         container_id = self._container_id
         if container_id:
             try:
@@ -474,6 +501,8 @@ class RemoteSshRuntime(BaseRuntime):
                         refreshed,
                     )
                 self._endpoint = refreshed
+                if self._pool_slot is not None:
+                    self._pool_slot.endpoint = refreshed
                 return refreshed
             except Exception as exc:
                 logger.warning(
@@ -704,30 +733,196 @@ class RemoteSshRuntime(BaseRuntime):
         finally:
             self.rest_delete_ms += (_time_module.monotonic() - t1) * 1000.0
 
-    async def start(self) -> None:
-        if self._destroyed:
-            raise RuntimeError("remote_ssh runtime was already destroyed")
+    async def _scan_baseline_pids(self) -> frozenset[int]:
+        """Scan running PIDs in a newly created/clean container to form the process whitelist.
 
-        self._validate_pem_file()
+        Excludes the scanning command itself and its immediate sshd/shell ancestry
+        so transient per-exec SSH children are not treated as permanent baseline daemons,
+        while PID 1, the main sshd listener, and any platform daemons ARE preserved.
+        """
+        # Walk up from $$ to collect the transient exec chain (bash -> sshd-session -> sshd).
+        # The root sshd listener has ppid=1 (or is PID 1), so we keep PID 1 and any
+        # ancestor whose ppid==1, while excluding the transient exec shell & its child.
+        scan_cmd = (
+            "python3 -c '"
+            "import os\n"
+            "procs = {}\n"
+            "for name in os.listdir(\"/proc\"):\n"
+            "    if not name.isdigit(): continue\n"
+            "    pid = int(name)\n"
+            "    try:\n"
+            "        with open(f\"/proc/{pid}/stat\", \"r\", encoding=\"utf-8\", errors=\"replace\") as f:\n"
+            "            stat = f.read()\n"
+            "        rest = stat[stat.rfind(\")\") + 2:].split()\n"
+            "        ppid = int(rest[1])\n"
+            "        procs[pid] = ppid\n"
+            "    except Exception:\n"
+            "        continue\n"
+            "transient = set()\n"
+            "cur = os.getpid()\n"
+            "while cur > 1 and cur in procs:\n"
+            "    ppid = procs[cur]\n"
+            "    if ppid <= 1:\n"
+            "        break\n"
+            "    transient.add(cur)\n"
+            "    cur = ppid\n"
+            "keep = sorted(p for p in procs if p not in transient)\n"
+            "print(\",\".join(str(p) for p in keep))\n"
+            "'"
+        )
+        rc, stdout_bytes, stderr_bytes = await self._run_ssh_stream(
+            scan_cmd, timeout=30.0, retry_on_disconnect=True
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"failed to scan baseline PIDs on {self.runtime_id} (rc={rc}): "
+                f"{stderr_bytes.decode(errors='replace')}"
+            )
+        raw = stdout_bytes.decode(errors="replace").strip()
+        pids: set[int] = {1}
+        for token in raw.split(","):
+            token = token.strip()
+            if token.isdigit():
+                pids.add(int(token))
+        logger.info(
+            "Recorded %d baseline whitelist PIDs for %s: %s",
+            len(pids),
+            self.runtime_id,
+            sorted(pids),
+        )
+        return frozenset(pids)
+
+    async def _kill_non_baseline_processes(self, baseline_pids: frozenset[int]) -> None:
+        """Kill every process in the container NOT in ``baseline_pids`` (preserving own SSH chain)."""
+        whitelist_csv = ",".join(str(p) for p in sorted(baseline_pids | {1}))
+        kill_py = (
+            "import os, signal, time\n"
+            f"whitelist = {{{whitelist_csv}}}\n"
+            "def read_procs():\n"
+            "    out = {}\n"
+            "    for name in os.listdir('/proc'):\n"
+            "        if not name.isdigit(): continue\n"
+            "        pid = int(name)\n"
+            "        try:\n"
+            "            with open(f'/proc/{pid}/stat', 'r', encoding='utf-8', errors='replace') as f:\n"
+            "                stat = f.read()\n"
+            "            rest = stat[stat.rfind(')') + 2:].split()\n"
+            "            out[pid] = int(rest[1])\n"
+            "        except Exception:\n"
+            "            continue\n"
+            "    return out\n"
+            "def self_chain(procs):\n"
+            "    chain = set()\n"
+            "    cur = os.getpid()\n"
+            "    while cur > 1 and cur in procs and cur not in chain:\n"
+            "        chain.add(cur)\n"
+            "        cur = procs[cur]\n"
+            "    return chain\n"
+            "for sig, wait_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.2)):\n"
+            "    procs = read_procs()\n"
+            "    protected = whitelist | self_chain(procs) | {1}\n"
+            "    targets = [p for p in procs if p not in protected]\n"
+            "    if not targets:\n"
+            "        break\n"
+            "    for p in targets:\n"
+            "        try:\n"
+            "            os.kill(p, sig)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    time.sleep(wait_s)\n"
+        )
+        rc, _, stderr_bytes = await self._run_ssh_stream(
+            f"python3 -c {shlex.quote(kill_py)}",
+            timeout=60.0,
+            retry_on_disconnect=True,
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"failed to kill non-baseline processes on {self.runtime_id} (rc={rc}): "
+                f"{stderr_bytes.decode(errors='replace')}"
+            )
+
+    def _workspace_reset_dirs(self) -> list[str]:
+        """Directories cleared during fast_init workspace reset."""
+        dirs: list[str] = [RUNTIME_SESSION_DIR]
+        if self.spec.workdir:
+            dirs.append(self.spec.workdir)
+        for extra in self._fast_init_config.extra_clean_dirs:
+            if extra not in dirs:
+                dirs.append(extra)
+        # Guard against ever wiping root or critical system roots
+        safe_dirs = []
+        for d in dirs:
+            norm = os.path.normpath(d)
+            if norm in {"/", "/bin", "/etc", "/lib", "/lib64", "/opt", "/root", "/usr", "/var", "/tmp"}:
+                raise ValueError(f"Refusing to wipe unsafe directory in fast_init reset: {d!r}")
+            safe_dirs.append(norm)
+        return safe_dirs
+
+    async def _reset_workspace_only(self) -> None:
+        """Clear ONLY the configured workspace directory (plus /polar/session) and recreate empty dirs."""
+        clean_dirs = self._workspace_reset_dirs()
+        parts: list[str] = []
+        for d in clean_dirs:
+            q = shlex.quote(d)
+            # Delete contents inside directory (including dotfiles) without removing mountpoint dir itself
+            parts.append(f"mkdir -p {q} && find {q} -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} +")
+        cmd = " && ".join(parts)
+        rc, _, stderr_bytes = await self._run_ssh_stream(
+            cmd, timeout=120.0, retry_on_disconnect=True
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"failed to reset workspace on {self.runtime_id} (rc={rc}): "
+                f"{stderr_bytes.decode(errors='replace')}"
+            )
+        await self._ensure_remote_session_dirs()
+
+    async def _sync_configured_dirs(self) -> None:
+        for local_src, remote_dst in self._sync_dirs:
+            src_path = Path(local_src)
+            if src_path.is_dir():
+                await self.upload_dir(str(src_path), remote_dst)
+            elif src_path.is_file():
+                await self.upload_file(str(src_path), remote_dst)
+            else:
+                logger.warning(
+                    "remote_ssh sync_dirs source missing, skipping: %s -> %s",
+                    local_src,
+                    remote_dst,
+                )
+
+    def _bind_slot(self, slot: PooledContainerSlot) -> None:
+        self._pool_slot = slot
+        self._container_id = slot.container_id
+        self._endpoint = slot.endpoint
+        self._pem_path_override = slot.pem_path
+
+    def _get_pool(self) -> RemoteSshContainerPool:
+        if self._pool_override is not None:
+            return self._pool_override
+        return get_or_create_container_pool(self._fast_init_config)
+
+    async def _create_rest_container_with_retry(
+        self,
+        base_name: str,
+        *,
+        allow_when_destroyed: bool = False,
+    ) -> tuple[str, SshEndpoint]:
+        """Create a fresh container via REST API with async polling and recreate retry."""
         ssh_public_key = self._load_ssh_public_key()
         max_attempts = max(1, int(self._rest_config.create_max_attempts))
         backoff_sec = max(0.0, float(self._rest_config.create_retry_backoff_sec))
         last_exc: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
-            if self._destroyed:
+            if self._destroyed and not allow_when_destroyed:
                 raise RuntimeError("remote_ssh runtime was destroyed during start")
-            attempt_name = (
-                self._container_name
-                if attempt == 1
-                else f"{self._container_name}-r{attempt}"
-            )
-            self._container_id = None
-            self._endpoint = None
+            attempt_name = base_name if attempt == 1 else f"{base_name}-r{attempt}"
+            created_id: str | None = None
             try:
-                # Step 1: async container creation via RESTful API
                 t0 = _time_module.monotonic()
-                self._container_id = await self._rest_client.create_container(
+                created_id = await self._rest_client.create_container(
                     name=attempt_name,
                     image=self.spec.image,
                     env=dict(self.spec.env),
@@ -744,77 +939,183 @@ class RemoteSshRuntime(BaseRuntime):
                 )
                 self.rest_create_ms += (_time_module.monotonic() - t0) * 1000.0
 
-                # Step 2: poll status until container is running (may take 5-10 min)
                 t1 = _time_module.monotonic()
-                await self._rest_client.wait_until_running(self._container_id)
+                await self._rest_client.wait_until_running(created_id)
                 self.rest_wait_ms += (_time_module.monotonic() - t1) * 1000.0
 
-                # Step 3: query SSH connection info
                 t2 = _time_module.monotonic()
-                self._endpoint = await self._rest_client.get_container_ssh_info(
-                    self._container_id,
+                endpoint = await self._rest_client.get_container_ssh_info(
+                    created_id,
                     default_user=self._ssh_config.user,
                 )
                 self.rest_ssh_info_ms += (_time_module.monotonic() - t2) * 1000.0
 
-                # Step 4: verify SSH reachability, establish reverse tunnel + watchdog, init dirs
-                await self._wait_for_ssh_ready(self._endpoint)
-                await self._start_reverse_tunnel(self._endpoint)
-                self._start_tunnel_watchdog()
-                await self._ensure_remote_session_dirs()
-
-                # Step 5: sync read-only/runtime directories that local Docker used to bind-mount
-                for local_src, remote_dst in self._sync_dirs:
-                    src_path = Path(local_src)
-                    if src_path.is_dir():
-                        await self.upload_dir(str(src_path), remote_dst)
-                    elif src_path.is_file():
-                        await self.upload_file(str(src_path), remote_dst)
-                    else:
-                        logger.warning(
-                            "remote_ssh sync_dirs source missing, skipping: %s -> %s",
-                            local_src,
-                            remote_dst,
-                        )
-                return
+                await self._wait_for_ssh_ready(endpoint)
+                return created_id, endpoint
             except asyncio.CancelledError:
-                failed_id = self._container_id
-                self._container_id = None
-                self._endpoint = None
                 self._destroyed = True
-                await self._cleanup_container(failed_id)
+                await self._cleanup_container(created_id)
                 raise
             except Exception as exc:
                 last_exc = exc
-                failed_id = self._container_id
-                self._container_id = None
-                self._endpoint = None
                 logger.warning(
-                    "remote_ssh start attempt %d/%d failed (name=%s container_id=%s): %s",
+                    "remote_ssh create attempt %d/%d failed (name=%s container_id=%s): %s",
                     attempt,
                     max_attempts,
                     attempt_name,
-                    failed_id,
+                    created_id,
                     exc,
                 )
-                await self._cleanup_container(failed_id)
-                if attempt < max_attempts and not self._destroyed:
+                await self._cleanup_container(created_id)
+                if attempt < max_attempts and (allow_when_destroyed or not self._destroyed):
                     if backoff_sec > 0:
                         await asyncio.sleep(backoff_sec)
                 else:
-                    self._destroyed = True
                     raise RuntimeError(
-                        f"remote_ssh runtime failed to start after {max_attempts} attempt(s): {last_exc}"
+                        f"remote_ssh failed to create container after {max_attempts} attempt(s): {last_exc}"
                     ) from last_exc
+        raise RuntimeError(f"remote_ssh create failed: {last_exc}")
+
+    async def _provision_pool_slot(
+        self,
+        slot: PooledContainerSlot,
+        *,
+        allow_when_destroyed: bool = False,
+    ) -> None:
+        """Ensure a pool slot has a live SSH container and recorded baseline PID whitelist."""
+        if slot.endpoint is None:
+            # Dynamically provision a new container for this slot via REST API
+            self._pem_path_override = None
+            cid, endpoint = await self._create_rest_container_with_retry(
+                f"polar-{slot.slot_id}",
+                allow_when_destroyed=allow_when_destroyed,
+            )
+            slot.container_id = cid
+            slot.endpoint = endpoint
+            slot.pem_path = None
+            slot.managed_by_rest = True
+        else:
+            # Pre-created static container: validate its PEM (if custom) and SSH readiness
+            self._bind_slot(slot)
+            self._validate_pem_file()
+            await self._wait_for_ssh_ready(slot.endpoint)
+
+        self._bind_slot(slot)
+        slot.baseline_pids = await self._scan_baseline_pids()
+        await self._ensure_remote_session_dirs()
+        await self._sync_configured_dirs()
+        slot.synced_dirs_done = True
+
+    async def _reset_pool_slot(self, slot: PooledContainerSlot) -> None:
+        """Kill non-baseline rollout processes and clear only the workspace on a pooled slot."""
+        self._bind_slot(slot)
+        if slot.endpoint is None:
+            raise RuntimeError(f"pool slot {slot.slot_id} has no SSH endpoint")
+        await self._assert_container_alive()
+        ok, err = await self._probe_ssh_once(slot.endpoint)
+        if not ok:
+            raise RuntimeError(
+                f"pool slot {slot.slot_id} SSH unreachable ({slot.endpoint.host}:{slot.endpoint.port}): {err}"
+            )
+        if not slot.baseline_pids:
+            slot.baseline_pids = await self._scan_baseline_pids()
+        await self._kill_non_baseline_processes(slot.baseline_pids)
+        await self._reset_workspace_only()
+        # Re-sync read-only dirs whose target lives inside the reset workspace (e.g. workdir/tools)
+        workspace_dirs = self._workspace_reset_dirs()
+        for local_src, remote_dst in self._sync_dirs:
+            dst_norm = os.path.normpath(remote_dst)
+            needs_resync = (not slot.synced_dirs_done) or any(
+                dst_norm == wd or dst_norm.startswith(wd + "/")
+                for wd in workspace_dirs
+            )
+            if not needs_resync:
+                continue
+            src_path = Path(local_src)
+            if src_path.is_dir():
+                await self.upload_dir(str(src_path), remote_dst)
+            elif src_path.is_file():
+                await self.upload_file(str(src_path), remote_dst)
+        slot.synced_dirs_done = True
+
+    async def _destroy_pool_slot(self, slot: PooledContainerSlot) -> None:
+        """Destroy a broken pooled container via REST API (stop + delete)."""
+        await self._cleanup_container(slot.container_id)
+
+    async def _start_fast_init(self) -> None:
+        pool = self._get_pool()
+        self._active_pool = pool
+        slot = await pool.acquire(
+            self.session_id,
+            provision_fn=self._provision_pool_slot,
+            reset_fn=self._reset_pool_slot,
+            destroy_fn=self._destroy_pool_slot,
+        )
+        self._bind_slot(slot)
+        try:
+            endpoint = self._require_endpoint()
+            await self._start_reverse_tunnel(endpoint)
+            self._start_tunnel_watchdog()
+        except Exception:
+            self._slot_unhealthy = True
+            await self.stop()
+            raise
+
+    async def _start_standard(self) -> None:
+        self._validate_pem_file()
+        try:
+            self._container_id, self._endpoint = await self._create_rest_container_with_retry(
+                self._container_name
+            )
+            await self._start_reverse_tunnel(self._endpoint)
+            self._start_tunnel_watchdog()
+            await self._ensure_remote_session_dirs()
+            await self._sync_configured_dirs()
+        except Exception:
+            await self.stop()
+            raise
+
+    async def start(self) -> None:
+        if self._destroyed:
+            raise RuntimeError("remote_ssh runtime was already destroyed")
+        if self._fast_init_config.enabled:
+            await self._start_fast_init()
+        else:
+            await self._start_standard()
 
     async def stop(self) -> None:
         if self._destroyed:
             return
         self._destroyed = True
+        await self._stop_reverse_tunnel()
+        self._active_job_dirs.clear()
+
+        if self._pool_slot is not None and self._active_pool is not None:
+            slot = self._pool_slot
+            pool = self._active_pool
+            unhealthy = self._slot_unhealthy
+            self._pool_slot = None
+            self._active_pool = None
+            try:
+                await pool.release(
+                    slot,
+                    reset_fn=self._reset_pool_slot,
+                    destroy_fn=self._destroy_pool_slot,
+                    provision_fn=lambda s: self._provision_pool_slot(
+                        s, allow_when_destroyed=True
+                    ),
+                    unhealthy=unhealthy,
+                )
+            finally:
+                self._container_id = None
+                self._endpoint = None
+                self._pem_path_override = None
+            return
+
         container_id = self._container_id
         self._container_id = None
         self._endpoint = None
-        self._active_job_dirs.clear()
+        self._pem_path_override = None
         await self._cleanup_container(container_id)
 
     async def cancel(self) -> None:

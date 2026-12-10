@@ -123,6 +123,38 @@ operator:
       tunnel_remote_port: 18100
       gateway_target_host: "127.0.0.1"
       gateway_target_port: 8200
+    # fast_init 容器复用池开关：
+    #   enabled: false（标准模式）-> 每次 rollout 通过 REST API 异步创建/停止/销毁容器
+    #   enabled: true （复用模式）-> 从容器池独占租用容器（同时最多 1 个任务/容器，队列超时默认 2 小时），
+    #                               不再每轮停删容器，改为杀掉基线白名单外进程 + 仅清空工作区后复用；
+    #                               容器失效时通过 REST API 删除并重建替换。
+    #   注意：eval 开启 refresh_runtime 时单 session 会同时占用 2 个容器，建议 pool_size >= 2。
+    fast_init:
+      enabled: false
+      pool_name: "ascendc-remote-pool"
+      # 池容量 N；若下面填了预创建 containers 且此处留空，默认等于 len(containers)
+      pool_size: 8
+      # 池满时排队等待超时（秒），默认 7200s（2 小时）
+      acquire_timeout_sec: 7200.0
+      # 容器健康检查/重置失败时通过 REST API 销毁并重建
+      recreate_unhealthy_via_rest: true
+      reset_on_acquire: true
+      reset_on_release: true
+      extra_clean_dirs: []
+      # 可选：预先创建好的 N 个 SSH 容器（不同 host/port/pem_path 均可）；留空则由 REST API 按需建满 pool_size 后复用
+      containers: []
+      # 示例：
+      # containers:
+      #   - container_id: "pre-ctr-01"
+      #     host: "10.0.1.11"
+      #     port: 2222
+      #     user: "root"
+      #     pem_path: "/path/to/key1.pem"
+      #   - container_id: "pre-ctr-02"
+      #     host: "10.0.1.12"
+      #     port: 2223
+      #     user: "root"
+      #     pem_path: "/path/to/key2.pem"
     env:
       SOC_VERSION: "ascend910b1"
       ASCENDC_SOC_VERSION: "ascend910b1"

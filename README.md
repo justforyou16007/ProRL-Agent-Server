@@ -75,6 +75,7 @@ cd web && npm install && npm run build
 ## Usage Guide
 
 - ⭐ [Choose your Agent Harness](src/polar/agent/README.md): Express your agent using the generic `shell` harness, or pick a preset shortcut.
+- 🔌 [Remote SSH + RESTful Runtime & `fast_init` Pool](src/polar/runtime/README.md): Standalone `pip`-installable remote container lifecycle, SSH/PEM reverse tunnel, disconnect recovery, and `fast_init` container reuse pool.
 - 🚀 [Trajectory Construction and Eval](src/polar/trajectory/README.md): See [builder](src/polar/trajectory/builder/README.md) and
   [evaluator](src/polar/trajectory/evaluator/README.md) guides for registered strategies.
 - 🔧 [Deployment Topology](src/polar/config/README.md): configure the Polar service.

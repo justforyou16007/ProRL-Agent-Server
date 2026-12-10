@@ -11,6 +11,11 @@ import pytest
 
 from polar.runtime.factory import create_runtime
 from polar.runtime.models import ExecResult, RuntimeSpec
+from polar.runtime.pool import (
+    FastInitPoolConfig,
+    RemoteSshContainerPool,
+    clear_container_pool_registry,
+)
 from polar.runtime.remote_ssh import RemoteSshRuntime
 from polar.runtime.rest_client import (
     RestApiConfig,
@@ -387,3 +392,192 @@ def test_remote_ssh_stream_retries_on_rc_255_and_watchdog_reconnects(tmp_path: P
             await rt._stop_reverse_tunnel()
 
     asyncio.run(scenario())
+
+
+def test_fast_init_pool_reuse_exclusivity_queue_and_per_container_pem(tmp_path: Path):
+    clear_container_pool_registry()
+    pem_default = tmp_path / "default.pem"
+    pem_a = tmp_path / "a.pem"
+    pem_b = tmp_path / "b.pem"
+    for p in (pem_default, pem_a, pem_b):
+        p.write_text("KEY", encoding="utf-8")
+
+    transport, calls = _make_mock_transport({})
+    fast_init_cfg = {
+        "enabled": True,
+        "pool_name": "test-static-pool",
+        "pool_size": 2,
+        "acquire_timeout_sec": 5.0,
+        "containers": [
+            {"container_id": "pre-a", "host": "10.0.1.1", "port": 2201, "user": "root", "pem_path": str(pem_a)},
+            {"container_id": "pre-b", "host": "10.0.1.2", "port": 2202, "user": "ubuntu", "pem_path": str(pem_b)},
+        ],
+    }
+    pool = RemoteSshContainerPool(FastInitPoolConfig.from_dict(fast_init_cfg))
+
+    def make_rt(session_id: str) -> RemoteSshRuntime:
+        spec = RuntimeSpec(
+            backend="remote_ssh",
+            image="ascendc-tilelang:v1",
+            workdir="/opt/workspace/agent_workdir",
+            kwargs={
+                "gateway_url": "http://127.0.0.1:8200",
+                "rest_api": {"base_url": "http://mock-api.local"},
+                "ssh": {"pem_path": str(pem_default)},
+                "fast_init": fast_init_cfg,
+            },
+        )
+        client = RestContainerLifecycleClient(
+            RestApiConfig.from_dict(spec.kwargs["rest_api"]), transport=transport
+        )
+        return RemoteSshRuntime(
+            spec,
+            session_id,
+            tmp_path / session_id,
+            rest_client=client,
+            container_pool=pool,
+        )
+
+    killed_whitelists: list[frozenset[int]] = []
+    workspace_resets: list[str] = []
+
+    def patch_rt(rt: RemoteSshRuntime):
+        rt._wait_for_ssh_ready = AsyncMock()
+        rt._probe_ssh_once = AsyncMock(return_value=(True, ""))
+        rt._start_reverse_tunnel = AsyncMock()
+        rt._start_tunnel_watchdog = lambda: None
+        rt._ensure_remote_session_dirs = AsyncMock()
+        rt._scan_baseline_pids = AsyncMock(return_value=frozenset({1, 42}))
+
+        async def rec_kill(wl: frozenset[int]):
+            killed_whitelists.append(wl)
+
+        async def rec_reset():
+            workspace_resets.append(rt.runtime_id)
+
+        rt._kill_non_baseline_processes = AsyncMock(side_effect=rec_kill)
+        rt._reset_workspace_only = AsyncMock(side_effect=rec_reset)
+        return rt
+
+    async def scenario():
+        # Two runtimes (e.g. agent + eval) occupy the 2 distinct slots simultaneously
+        rt1 = patch_rt(make_rt("sess-agent"))
+        rt2 = patch_rt(make_rt("sess-eval"))
+        rt3 = patch_rt(make_rt("sess-queued"))
+
+        await rt1.start()
+        await rt2.start()
+        assert {rt1.runtime_id, rt2.runtime_id} == {"pre-a", "pre-b"}
+        assert str(rt1._validate_pem_file()) == str(pem_a)
+        assert str(rt2._validate_pem_file()) == str(pem_b)
+        assert pool.leased_count == 2 and pool.idle_count == 0
+
+        # 3rd caller queues until rt1 releases its slot (never shares a container)
+        rt3_task = asyncio.create_task(rt3.start())
+        await asyncio.sleep(0.05)
+        assert not rt3_task.done()
+        assert pool.waiter_count == 1
+
+        # Releasing rt1 does NOT call REST stop/delete; it kills non-baseline PIDs, resets workspace, and hands slot to rt3
+        await rt1.stop()
+        await asyncio.wait_for(rt3_task, timeout=2.0)
+        assert rt3.runtime_id == "pre-a"
+        assert calls == []  # zero REST calls for healthy pre-created containers
+        assert killed_whitelists and all(wl == frozenset({1, 42}) for wl in killed_whitelists)
+        assert "pre-a" in workspace_resets
+
+        await rt2.stop()
+        await rt3.stop()
+        assert pool.leased_count == 0 and pool.idle_count == 2
+
+    asyncio.run(scenario())
+
+
+def test_fast_init_pool_recreates_unhealthy_container_via_rest(tmp_path: Path):
+    clear_container_pool_registry()
+    pem = tmp_path / "sandbox.pem"
+    pem.write_text("KEY", encoding="utf-8")
+
+    transport, calls = _make_mock_transport(
+        {
+            "ctr-old": {
+                "start": ["running"],
+                "stop": ["stopping", "stopped"],
+                "delete": ["deleting", 404],
+            },
+            "ctr-rebuilt": {
+                "start": ["pending", "running"],
+                "stop": ["stopped"],
+                "delete": [404],
+            },
+        }
+    )
+    fast_init_cfg = {
+        "enabled": True,
+        "pool_name": "test-rest-rebuild",
+        "pool_size": 1,
+        "acquire_timeout_sec": 5.0,
+        "recreate_unhealthy_via_rest": True,
+    }
+    pool = RemoteSshContainerPool(FastInitPoolConfig.from_dict(fast_init_cfg))
+
+    def make_rt(session_id: str) -> RemoteSshRuntime:
+        spec = RuntimeSpec(
+            backend="remote_ssh",
+            image="ascendc-tilelang:v1",
+            workdir="/opt/workspace/agent_workdir",
+            kwargs={
+                "gateway_url": "http://127.0.0.1:8200",
+                "rest_api": {
+                    "base_url": "http://mock-api.local",
+                    "poll_interval_sec": 0.001,
+                    "create_retry_backoff_sec": 0.0,
+                },
+                "ssh": {"pem_path": str(pem)},
+                "fast_init": fast_init_cfg,
+            },
+        )
+        client = RestContainerLifecycleClient(
+            RestApiConfig.from_dict(spec.kwargs["rest_api"]), transport=transport
+        )
+        rt = RemoteSshRuntime(
+            spec,
+            session_id,
+            tmp_path / session_id,
+            rest_client=client,
+            container_pool=pool,
+        )
+        rt._wait_for_ssh_ready = AsyncMock()
+        rt._start_reverse_tunnel = AsyncMock()
+        rt._start_tunnel_watchdog = lambda: None
+        rt._ensure_remote_session_dirs = AsyncMock()
+        rt._scan_baseline_pids = AsyncMock(return_value=frozenset({1, 99}))
+        return rt
+
+    async def scenario():
+        # First lease creates ctr-old via REST
+        rt1 = make_rt("sess-1")
+        rt1._probe_ssh_once = AsyncMock(return_value=(True, ""))
+        rt1._kill_non_baseline_processes = AsyncMock()
+        rt1._reset_workspace_only = AsyncMock()
+        await rt1.start()
+        assert rt1.runtime_id == "ctr-old"
+        await rt1.stop()
+
+        # Second lease finds ctr-old SSH broken -> destroys ctr-old via REST and recreates ctr-rebuilt
+        rt2 = make_rt("sess-2")
+        rt2._probe_ssh_once = AsyncMock(return_value=(False, "Connection refused"))
+        rt2._kill_non_baseline_processes = AsyncMock()
+        rt2._reset_workspace_only = AsyncMock()
+        await rt2.start()
+        assert rt2.runtime_id == "ctr-rebuilt"
+        # Next stop succeeds cleanly (no further REST delete)
+        rt2._probe_ssh_once = AsyncMock(return_value=(True, ""))
+        await rt2.stop()
+
+    asyncio.run(scenario())
+    assert ("POST", "/api/v1/containers/ctr-old/stop") in calls
+    assert ("DELETE", "/api/v1/containers/ctr-old") in calls
+    assert ("GET", "/api/v1/containers/ctr-rebuilt/ssh") in calls
+    # ctr-rebuilt stays warm in the pool and is NOT deleted on rt2.stop()
+    assert ("DELETE", "/api/v1/containers/ctr-rebuilt") not in calls
