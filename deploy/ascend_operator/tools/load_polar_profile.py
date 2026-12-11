@@ -69,6 +69,11 @@ def _operator_prepare(
     task_assets_dir: str | None = None,
     only_project_skills: bool = False,
 ) -> list[dict]:
+    if workflow == "ascendc_sandbox":
+        # Environment preparation (workspace reset, install_commands, environment/ upload,
+        # .cannbot/skills provisioning) is handled directly by ascendc_sandbox.KernelSandbox
+        # via GatewayNodeManager._prepare_ascendc_sandbox_runtime.
+        return []
     if workflow == "cannbot":
         return [
             {
@@ -130,7 +135,28 @@ def _operator_prepare(
     return actions
 
 
-def _evaluator_config(*, workflow: str, evaluator: dict, workdir: str) -> dict:
+def _evaluator_config(
+    *,
+    workflow: str,
+    evaluator: dict,
+    workdir: str,
+    sandbox_cfg: dict | None = None,
+) -> dict:
+    if workflow == "ascendc_sandbox":
+        sb = dict(sandbox_cfg or {})
+        cfg: dict = {
+            "lazy_refresh_runtime": True,
+            "op_name": "{op_name}",
+            "workdir": workdir,
+            "reward_mode": str(evaluator.get("reward_mode") or "score"),
+        }
+        if sb.get("tasks_root"):
+            cfg["tasks_root"] = str(sb["tasks_root"])
+        if sb.get("task_dir"):
+            cfg["task_dir"] = str(sb["task_dir"])
+        if sb.get("sandbox_package_dir"):
+            cfg["sandbox_package_dir"] = str(sb["sandbox_package_dir"])
+        return cfg
     if workflow == "cannbot":
         return {
             "lazy_refresh_runtime": True,
@@ -195,7 +221,7 @@ def main() -> int:
     agent = _mapping(operator.get("agent"))
     evaluator = _mapping(operator.get("evaluator"))
     workflow = str(operator_runtime.get("workflow") or "legacy").strip().lower()
-    if workflow not in {"legacy", "cannbot", "task_request"}:
+    if workflow not in {"legacy", "cannbot", "task_request", "ascendc_sandbox"}:
         raise SystemExit(f"unsupported operator_runtime.workflow: {workflow!r}")
     # backend: triton(默认,原样)| ascendc(prepare 上传 input/{op}.py + --backend ascendc)
     backend = str(operator_runtime.get("backend") or "triton").strip().lower()
@@ -313,14 +339,46 @@ def main() -> int:
         task_assets_dir=task_assets_dir,
         only_project_skills=only_project_skills,
     )
+    sandbox_cfg: dict = {}
+    if workflow == "ascendc_sandbox":
+        raw_sb = _mapping(operator_runtime.get("ascendc_sandbox"))
+        sandbox_cfg = {
+            "op_name": "{op_name}",
+            "tasks_root": (
+                _repo_path(repo, raw_sb["tasks_root"])
+                if raw_sb.get("tasks_root")
+                else ""
+            ),
+            "task_dir": str(raw_sb.get("task_dir") or ""),
+            "skills_source": (
+                _repo_path(repo, raw_sb["skills_source"])
+                if raw_sb.get("skills_source")
+                else ""
+            ),
+            "sandbox_package_dir": (
+                _repo_path(repo, raw_sb["sandbox_package_dir"])
+                if raw_sb.get("sandbox_package_dir")
+                else ""
+            ),
+            "install_commands": [
+                str(c) for c in (raw_sb.get("install_commands") or []) if str(c).strip()
+            ],
+            "prepare_timeout_sec": float(raw_sb.get("prepare_timeout_sec", 180.0)),
+        }
+
     runtime_backend = str(runtime.get("backend") or "docker").strip().lower()
     if runtime_backend == "remote_ssh":
         # 远端容器无法使用宿主机 bind mount，改为启动后通过 SSH 同步这些目录到容器内。
-        sync_dirs = [
-            {"source": vol.split(":")[0], "target": vol.split(":")[1]}
-            for vol in volumes
-            if len(vol.split(":")) >= 2
-        ]
+        # ascendc_sandbox workflow 由 KernelSandbox 负责上传 environment/ 和 .cannbot/skills，
+        # 不需要同步旧的 operator_runtime 目录。
+        if workflow == "ascendc_sandbox":
+            sync_dirs = []
+        else:
+            sync_dirs = [
+                {"source": vol.split(":")[0], "target": vol.split(":")[1]}
+                for vol in volumes
+                if len(vol.split(":")) >= 2
+            ]
         # 允许 profile 在 operator.runtime.sync_dirs 额外覆盖/追加
         if runtime.get("sync_dirs"):
             sync_dirs = list(runtime.get("sync_dirs"))
@@ -328,6 +386,12 @@ def main() -> int:
         ssh_cfg.setdefault("gateway_target_host", "127.0.0.1")
         ssh_cfg.setdefault("gateway_target_port", gateway_port)
         fast_init_cfg = dict(_mapping(runtime.get("fast_init")))
+        if workflow == "ascendc_sandbox":
+            extra_clean = list(fast_init_cfg.get("extra_clean_dirs") or [])
+            for d in ("/logs/artifacts", "/logs/verifier"):
+                if d not in extra_clean:
+                    extra_clean.append(d)
+            fast_init_cfg["extra_clean_dirs"] = extra_clean
         runtime_kwargs: dict = {
             "rest_api": dict(_mapping(runtime.get("rest_api"))),
             "ssh": ssh_cfg,
@@ -340,6 +404,8 @@ def main() -> int:
             "ascend": {"pool": npu_pool, "lock_dir": npu_lock_dir, "lease_at_start": False},
             "volumes": volumes,
         }
+    if workflow == "ascendc_sandbox":
+        runtime_kwargs["ascendc_sandbox"] = sandbox_cfg
     runtime_spec = {
         "backend": runtime_backend,
         "image": str(runtime.get("image", "sandbox:v1")),
@@ -350,13 +416,15 @@ def main() -> int:
         "prepare": prepare,
         "eval_prepare": eval_prepare,
     }
+    eval_kwargs = dict(runtime_kwargs)
+    eval_kwargs.pop("ascendc_sandbox", None)
     evaluator_runtime = {
         "backend": runtime_spec["backend"],
         "image": runtime_spec["image"],
         "network": runtime_spec["network"],
         "workdir": runtime_spec["workdir"],
         "env": eval_env,
-        "kwargs": runtime_spec["kwargs"],
+        "kwargs": eval_kwargs,
         "eval_prepare": eval_prepare,
     }
     # rollout block: bare (host/port/url/save_dir) for task_request; operator_samples adds the
@@ -415,7 +483,11 @@ def main() -> int:
                 "runtime": runtime_spec,
                 "agent": agent_block,
                 "evaluator": {
-                    "strategy": "operator_judge",
+                    "strategy": (
+                        "ascendc_sandbox"
+                        if workflow == "ascendc_sandbox"
+                        else "operator_judge"
+                    ),
                     "refresh_runtime": True,
                     "runtime": evaluator_runtime,
                     "env": {
@@ -426,6 +498,7 @@ def main() -> int:
                         workflow=workflow,
                         evaluator=evaluator,
                         workdir=str(runtime_spec["workdir"]),
+                        sandbox_cfg=sandbox_cfg,
                     ),
                 },
                 "builder": {"strategy": "prefix_merging", "config": {}},

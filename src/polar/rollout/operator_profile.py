@@ -64,6 +64,14 @@ def _attach_task_source(
     if task_source is None:
         return rendered_profile
 
+    # ascendc_sandbox workflow loads full TrajEvo TaskPackage directories directly
+    # (task.toml / instruction.md / environment/ / tests/) and does not use single-file
+    # upload_file rewriting.
+    runtime_block = rendered_profile.get("runtime")
+    if isinstance(runtime_block, dict) and isinstance(runtime_block.get("kwargs"), dict):
+        if runtime_block["kwargs"].get("ascendc_sandbox"):
+            return rendered_profile
+
     source_hash = hashlib.sha256(task_source.encode("utf-8")).hexdigest()
     expected_hash = request.sample.task_source_sha256
     if expected_hash and expected_hash != source_hash:

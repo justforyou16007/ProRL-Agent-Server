@@ -1,0 +1,164 @@
+# AscendC 统一 SFT/RL 环境 profile（Polar Gateway 代理 vLLM + TrajEvo ascendc-sandbox 环境与判分）
+#
+# 架构链路:
+#   训练/vLLM (vime-ascendc)
+#       │  直连 HTTP（任务提交 / 回调 / 权重更新 pause-resume / vLLM proxy）
+#       ▼
+#   Polar Server（部署在非训练主机：保留 Rollout Server + Gateway 抓 token_ids/logprobs/policy_version）
+#       │  环境准备 / 源码收集 / 独立验证器判分 -> 统一调用 third_party/trajevo/packages/ascendc-sandbox
+#       │  底层容器供给 / SSH+PEM / -R 反向隧道 / fast_init 复用池 -> polar.runtime (remote_ssh)
+#       ▼
+#   远端沙箱容器（与 TrajEvo SFT 数据生成使用同一套 TaskPackage、CLAUDE.md、.cannbot/skills 与 verifier）
+#
+# 使用前在运行机器上替换标注 <PLACEHOLDER_...> 的字段：
+#   1. service.rollout_url / service.gateway_url : 改成 Polar 所在非训练主机的 IP
+#   2. service.sglang_router_url                 : 改成训练侧 vLLM proxy 地址 (VLLM_ROUTER_IP:VLLM_ROUTER_PORT)
+#   3. operator_runtime.ascendc_sandbox.*        : 指向 TrajEvo TaskPackage 任务根目录与 skills.tar.gz
+#   4. operator.runtime.rest_api.*               : 改成真实容器平台的 RESTful API 地址、鉴权和路径模板
+#   5. operator.runtime.ssh.pem_path             : 改成 Polar 主机上的 .pem 私钥路径（chmod 600）
+service:
+  bind_host: 0.0.0.0
+  rollout_url: http://<PLACEHOLDER_POLAR_HOST>:8180
+  gateway_url: http://<PLACEHOLDER_POLAR_HOST>:8200
+  sglang_router_url: http://<PLACEHOLDER_VLLM_ROUTER_HOST>:8011
+  inference_engine: vllm
+  model_served: /home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-4t-bf16
+
+paths:
+  output_dir: output/ascend_operator
+  operator_runtime_dir: operator_runtime_t2a
+
+operator_runtime:
+  workflow: ascendc_sandbox
+  backend: ascendc
+  # TrajEvo ascendc-sandbox 配置（与 SFT 数据生产 100% 共用）
+  ascendc_sandbox:
+    # TrajEvo TaskPackage 根目录，其下每个算子子目录含 task.toml / instruction.md / environment/ / tests/test.sh
+    tasks_root: "<PLACEHOLDER_TRAJEVO_TASKS_ROOT>"
+    # 可选：若不想按 {op_name} 拼路径，可直接指定单个 task 目录模板（如 /data/tasks/{op_name}）
+    task_dir: ""
+    # 与 TrajEvo SFT 共用的 skills 压缩包或目录（如 ../trajevo/src/trajevo/resources/kernel/cannbot/skills.tar.gz）
+    skills_source: "../trajevo/src/trajevo/resources/kernel/cannbot/skills.tar.gz"
+    # 若未 pip install -e third_party/trajevo/packages/ascendc-sandbox，可指定包目录自动加入 sys.path
+    sandbox_package_dir: "../trajevo/packages/ascendc-sandbox"
+    install_commands: []
+    prepare_timeout_sec: 180.0
+  npu_lease:
+    enabled: false
+
+observer:
+  host: 0.0.0.0
+  port: 18189
+
+gateway:
+  node_id: ascend-sandbox-node-01
+  release_session_affinity: true
+  max_init_workers: 8
+  max_run_workers: 64
+  max_postrun_workers: 16
+  session_trace_json: true
+  persist_traces_dir: perfetto_traces
+  persist_session_artifacts: true
+  session_artifacts_max_bytes: 2147483648
+  session_artifacts_max_files: 1000
+  observability:
+    prometheus_enabled: true
+    rl_insight_url: http://127.0.0.1:18080
+    otlp_endpoint: http://127.0.0.1:4318/v1/traces
+  completion_persistence:
+    enabled: true
+    max_field_bytes: 67108864
+    queue_size: 4096
+
+operator:
+  profile: operator_npu
+  timeout_seconds: 21600.0
+  runtime:
+    backend: remote_ssh
+    image: ascendc-tilelang:v1
+    workdir: /opt/workspace/agent_workdir
+    rest_api:
+      base_url: "http://<PLACEHOLDER_CONTAINER_API_HOST>:19000"
+      auth_token: "<PLACEHOLDER_API_TOKEN>"
+      auth_header: "Authorization"
+      auth_scheme: "Bearer"
+      create_path: "/api/v1/containers"
+      create_method: "POST"
+      status_path: "/api/v1/containers/{container_id}/status"
+      status_method: "GET"
+      ssh_info_path: "/api/v1/containers/{container_id}/ssh"
+      ssh_info_method: "GET"
+      stop_path: "/api/v1/containers/{container_id}/stop"
+      stop_method: "POST"
+      delete_path: "/api/v1/containers/{container_id}"
+      delete_method: "DELETE"
+      request_timeout_sec: 30.0
+      poll_interval_sec: 5.0
+      start_timeout_sec: 900.0
+      stop_timeout_sec: 600.0
+      delete_timeout_sec: 600.0
+      wait_for_stop: true
+      wait_for_delete: true
+      create_max_attempts: 3
+      create_retry_backoff_sec: 10.0
+      max_consecutive_poll_errors: 5
+      running_statuses: ["running", "ready", "started"]
+      failed_statuses: ["failed", "error", "exited", "stopped", "deleted"]
+      stopped_statuses: ["stopped", "exited", "terminated", "deleted"]
+      stop_failed_statuses: ["failed", "error"]
+      deleted_statuses: ["deleted", "removed", "not_found"]
+      delete_failed_statuses: ["failed", "error"]
+      create_extra_payload: {}
+    ssh:
+      pem_path: "/path/to/<PLACEHOLDER_KEY>.pem"
+      public_key_path: ""
+      user: "root"
+      strict_host_key_checking: "no"
+      connect_timeout_sec: 15
+      ssh_ready_timeout_sec: 120.0
+      ssh_ready_interval_sec: 2.0
+      server_alive_interval_sec: 15
+      server_alive_count_max: 3
+      ssh_retry_attempts: 5
+      ssh_retry_backoff_sec: 2.0
+      tunnel_reconnect_interval_sec: 2.0
+      tunnel_reconnect_max_backoff_sec: 15.0
+      exec_detached: true
+      reverse_tunnel_enabled: true
+      tunnel_remote_port: 18100
+      gateway_target_host: "127.0.0.1"
+      gateway_target_port: 8200
+    # fast_init 容器复用池开关（支持预创建容器或 REST 自动建池；load_polar_profile 会自动把 /logs/artifacts 与 /logs/verifier 加入清理列表）
+    fast_init:
+      enabled: false
+      pool_name: "ascendc-sandbox-pool"
+      pool_size: 8
+      acquire_timeout_sec: 7200.0
+      recreate_unhealthy_via_rest: true
+      reset_on_acquire: true
+      reset_on_release: true
+      extra_clean_dirs: ["/logs/artifacts", "/logs/verifier"]
+      containers: []
+    env:
+      SOC_VERSION: "ascend910b1"
+      ASCENDC_SOC_VERSION: "ascend910b1"
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "237568"
+
+  agent:
+    env:
+      BASH_DEFAULT_TIMEOUT_MS: "2700000"
+      BASH_MAX_TIMEOUT_MS: "2700000"
+    model_name: claude-opus-4-5
+    max_turns: 150
+    skills_path: ""
+    max_output_tokens: 24576
+    inference_timeout_ms: 14400000
+    allowed_tools: "Bash Read Edit Write Grep Glob"
+    disallowed_tools: "Skill AskUserQuestion CronCreate CronDelete CronList EnterPlanMode EnterWorktree ExitPlanMode ExitWorktree NotebookEdit ScheduleWakeup TaskCreate TaskGet TaskList TaskOutput TaskStop TaskUpdate TodoWrite WebFetch WebSearch Workflow Agent"
+    append_system_prompt: >-
+      Follow ./CLAUDE.md and the task instruction in the workspace. Do not ask user questions in this non-interactive run.
+
+  evaluator:
+    # score: 使用 verifier reward.json 的连续/部分得分；binary: 仅用 task_completed_correctly (0/1)
+    reward_mode: score
+    env: {}

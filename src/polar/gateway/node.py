@@ -686,6 +686,10 @@ class GatewayNodeManager:
         跳过会导致 judge 在没铺 input/ 的空容器上判分 → 假 input_load_failed → 丢弃产出 + 无谓 retry。
         """
         steps = actions if actions is not None else spec.prepare
+        if log_prefix == "prepare" and spec.kwargs.get("ascendc_sandbox"):
+            await self._prepare_ascendc_sandbox_runtime(
+                runtime, spec, request, managed
+            )
         base_env = self._runtime_env(request, managed, runtime_override=runtime)
         for i, action in enumerate(steps):
             if honor_cancel and managed.cancel_requested:
@@ -1461,9 +1465,14 @@ class GatewayNodeManager:
         if live_runtime is None:
             raise RuntimeError("runtime is required for lazy evaluation")
 
-        submission_context = await self._extract_operator_judge_submission(
-            managed, evaluator_spec
-        )
+        if evaluator_spec.strategy == "ascendc_sandbox":
+            submission_context = await self._extract_ascendc_sandbox_artifacts(
+                managed, evaluator_spec
+            )
+        else:
+            submission_context = await self._extract_operator_judge_submission(
+                managed, evaluator_spec
+            )
 
         # Harness postrun steps still belong to the agent runtime. Run them
         # before stopping the runtime, then clear the list so teardown does not
@@ -1585,6 +1594,104 @@ class GatewayNodeManager:
             )
 
         return self._merge_eval_result(trajectory, eval_result, evaluator_spec)
+
+    async def _prepare_ascendc_sandbox_runtime(
+        self,
+        runtime: BaseRuntime,
+        spec: RuntimeSpec,
+        request: SessionDispatchRequest,
+        managed: ManagedSession,
+    ) -> None:
+        """Prepare an agent container using TrajEvo's ``ascendc-sandbox`` for 100% SFT/RL alignment.
+
+        Runs ``KernelSandbox._prepare_workspace`` (clears workdir/logs and optional install commands),
+        uploads the TaskPackage ``environment/`` directory, and provisions ``.cannbot/skills/``.
+        """
+        cfg = spec.kwargs.get("ascendc_sandbox")
+        if not isinstance(cfg, dict):
+            return
+        from polar.trajectory.evaluator.ascendc_sandbox import (
+            _ensure_ascendc_sandbox_importable,
+            _resolve_task_dir,
+        )
+
+        _ensure_ascendc_sandbox_importable(cfg.get("sandbox_package_dir"))
+        from ascendc_sandbox import KernelSandbox, RuntimeConfig, load_task_package
+
+        op_name = (
+            cfg.get("op_name")
+            or (request.metadata or {}).get("op_name")
+            or ((request.metadata or {}).get("sample_metadata") or {}).get("op_name")
+        )
+        task_path = _resolve_task_dir(
+            task_dir=cfg.get("task_dir"),
+            tasks_root=cfg.get("tasks_root"),
+            op_name=op_name,
+        )
+        task = load_task_package(task_path)
+        skills_raw = str(cfg.get("skills_source") or "").strip()
+        install_cmds = tuple(
+            str(c).strip()
+            for c in (cfg.get("install_commands") or ())
+            if str(c).strip()
+        )
+        sandbox = KernelSandbox(
+            RuntimeConfig(
+                workdir=spec.workdir or "/opt/workspace/agent_workdir",
+                skills_source=Path(skills_raw).expanduser() if skills_raw else None,
+                install_commands=install_cmds,
+                prepare_timeout_sec=float(cfg.get("prepare_timeout_sec", 180.0)),
+            )
+        )
+        workdir = await self._await_with_budget(
+            sandbox._prepare_workspace(runtime, run_install=True),
+            managed,
+        )
+        if task.environment_dir.is_dir():
+            await self._await_with_budget(
+                runtime.upload_dir(str(task.environment_dir), workdir),
+                managed,
+            )
+        await self._await_with_budget(
+            sandbox._install_skills(runtime, workdir),
+            managed,
+        )
+
+    async def _extract_ascendc_sandbox_artifacts(
+        self,
+        managed: ManagedSession,
+        evaluator_spec: EvaluatorSpec,
+    ) -> dict[str, Any]:
+        """Collect pure kernel sources from the agent container via ``ascendc-sandbox`` before
+        stopping the agent runtime under lazy ``refresh_runtime``."""
+        runtime = managed.runtime
+        if runtime is None:
+            raise RuntimeError("runtime is required to collect ascendc_sandbox artifacts")
+        from polar.trajectory.evaluator.ascendc_sandbox import (
+            _ensure_ascendc_sandbox_importable,
+            _resolve_task_dir,
+        )
+
+        cfg = evaluator_spec.config or {}
+        _ensure_ascendc_sandbox_importable(cfg.get("sandbox_package_dir"))
+        from ascendc_sandbox import KernelSandbox, RuntimeConfig, load_task_package
+
+        task_path = _resolve_task_dir(
+            task_dir=cfg.get("task_dir"),
+            tasks_root=cfg.get("tasks_root"),
+            op_name=cfg.get("op_name") or (managed.request.metadata or {}).get("op_name"),
+        )
+        task = load_task_package(task_path)
+        workdir = str(cfg.get("workdir") or runtime.spec.workdir or "/opt/workspace/agent_workdir")
+        sandbox = KernelSandbox(RuntimeConfig(workdir=workdir))
+        dest_dir = managed.artifacts_dir / "ascendc_sandbox"
+        artifacts_local, _, _ = await sandbox.collect_artifacts(
+            runtime,
+            workdir,
+            task,
+            dest_dir,
+        )
+        return {"sandbox_artifacts_dir": str(artifacts_local)}
 
     async def _extract_operator_judge_submission(
         self,
