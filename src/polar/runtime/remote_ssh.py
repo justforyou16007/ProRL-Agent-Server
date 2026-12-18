@@ -47,11 +47,6 @@ import uuid
 
 from polar.runtime.base import (
     BaseRuntime,
-    RUNTIME_AGENT_LOG_DIR,
-    RUNTIME_ARTIFACTS_DIR,
-    RUNTIME_EVAL_ARTIFACT_DIR,
-    RUNTIME_EVAL_LOG_DIR,
-    RUNTIME_LOGS_DIR,
     RUNTIME_SESSION_DIR,
 )
 from polar.runtime.models import ExecResult, RuntimeSpec
@@ -71,7 +66,6 @@ from polar.runtime.rest_client import (
 logger = logging.getLogger(__name__)
 
 _SSH_TRANSPORT_ERROR_RC = 255
-_REMOTE_EXEC_JOBS_DIR = f"{RUNTIME_SESSION_DIR}/.exec_jobs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +93,9 @@ class SshRuntimeConfig:
     gateway_target_host: str = "127.0.0.1"
     gateway_target_port: int = 8200
     extra_ssh_options: tuple[str, ...] = ()
+    # Remote session root inside the container. Non-root users (e.g. ma-user)
+    # cannot mkdir /polar, so this must be configurable; default keeps old behavior.
+    session_dir: str = RUNTIME_SESSION_DIR
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> SshRuntimeConfig:
@@ -167,6 +164,10 @@ class SshRuntimeConfig:
                 data.get("gateway_target_port", defaults.gateway_target_port)
             ),
             extra_ssh_options=tuple(str(item) for item in extra if str(item).strip()),
+            session_dir=(
+                str(data.get("session_dir") or defaults.session_dir).strip().rstrip("/")
+                or defaults.session_dir
+            ),
         )
 
 
@@ -204,6 +205,17 @@ class RemoteSshRuntime(BaseRuntime):
         self._sync_dirs: list[tuple[str, str]] = self._parse_sync_dirs(
             spec.kwargs.get("sync_dirs")
         )
+
+        # Derive per-instance session paths from ssh.session_dir (defaults to /polar/session)
+        # and override BaseRuntime attributes so presets/gateway follow automatically.
+        self._session_root = self._ssh_config.session_dir
+        self._exec_jobs_dir = f"{self._session_root}/.exec_jobs"
+        self.runtime_session_dir = self._session_root
+        self.runtime_artifacts_dir = f"{self._session_root}/artifacts"
+        self.runtime_logs_dir = f"{self._session_root}/logs"
+        self.runtime_agent_log_dir = f"{self._session_root}/logs/agent"
+        self._eval_log_dir = f"{self._session_root}/logs/eval"
+        self._eval_artifact_dir = f"{self._session_root}/eval_artifacts"
 
         # Operation timings (ms)
         self.rest_create_ms: float = 0.0
@@ -693,13 +705,13 @@ class RemoteSshRuntime(BaseRuntime):
 
     async def _ensure_remote_session_dirs(self) -> None:
         dirs = [
-            RUNTIME_SESSION_DIR,
-            RUNTIME_ARTIFACTS_DIR,
-            RUNTIME_LOGS_DIR,
-            RUNTIME_AGENT_LOG_DIR,
-            RUNTIME_EVAL_LOG_DIR,
-            RUNTIME_EVAL_ARTIFACT_DIR,
-            _REMOTE_EXEC_JOBS_DIR,
+            self._session_root,
+            self.runtime_artifacts_dir,
+            self.runtime_logs_dir,
+            self.runtime_agent_log_dir,
+            self._eval_log_dir,
+            self._eval_artifact_dir,
+            self._exec_jobs_dir,
         ]
         if self.spec.workdir:
             dirs.append(self.spec.workdir)
@@ -844,7 +856,7 @@ class RemoteSshRuntime(BaseRuntime):
 
     def _workspace_reset_dirs(self) -> list[str]:
         """Directories cleared during fast_init workspace reset."""
-        dirs: list[str] = [RUNTIME_SESSION_DIR]
+        dirs: list[str] = [self._session_root]
         if self.spec.workdir:
             dirs.append(self.spec.workdir)
         for extra in self._fast_init_config.extra_clean_dirs:
@@ -1208,7 +1220,7 @@ class RemoteSshRuntime(BaseRuntime):
     ) -> ExecResult:
         """Run a command detached inside the container so SSH drops never kill it."""
         job_id = uuid.uuid4().hex[:16]
-        job_dir = f"{_REMOTE_EXEC_JOBS_DIR}/{job_id}"
+        job_dir = f"{self._exec_jobs_dir}/{job_id}"
         q = shlex.quote(job_dir)
         deadline = None if timeout_sec is None else _time_module.monotonic() + timeout_sec
 

@@ -32,7 +32,10 @@ still using the same driver/device mounts.
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows hosts: Ascend-docker backend unavailable
+    fcntl = None  # type: ignore[assignment]
 import os
 from typing import Any
 
