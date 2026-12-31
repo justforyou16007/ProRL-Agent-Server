@@ -868,7 +868,7 @@ class GatewayNodeManager:
         evaluator = request.evaluator
         if evaluator is None or not evaluator.refresh_runtime:
             return False
-        if evaluator.strategy != "operator_judge":
+        if evaluator.strategy not in {"operator_judge", "ascendc_sandbox"}:
             return False
         return bool(evaluator.config.get("lazy_refresh_runtime"))
 
@@ -1670,6 +1670,7 @@ class GatewayNodeManager:
         from polar.trajectory.evaluator.ascendc_sandbox import (
             _ensure_ascendc_sandbox_importable,
             _resolve_task_dir,
+            collect_sandbox_artifacts,
         )
 
         cfg = evaluator_spec.config or {}
@@ -1685,7 +1686,8 @@ class GatewayNodeManager:
         workdir = str(cfg.get("workdir") or runtime.spec.workdir or "/opt/workspace/agent_workdir")
         sandbox = KernelSandbox(RuntimeConfig(workdir=workdir))
         dest_dir = managed.artifacts_dir / "ascendc_sandbox"
-        artifacts_local, _, _ = await sandbox.collect_artifacts(
+        artifacts_local = await collect_sandbox_artifacts(
+            sandbox,
             runtime,
             workdir,
             task,
