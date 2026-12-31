@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
 
 from polar.agent.models import AgentRunResult, AgentSpec
 from polar.gateway.dispatcher import ManagedSession
@@ -11,6 +14,7 @@ from polar.rollout.models import SessionDispatchRequest
 from polar.rollout.timer import StageTimer
 from polar.runtime.base import BaseRuntime
 from polar.runtime.models import ExecInput, ExecResult, PrepareAction, RuntimeSpec
+from polar.trajectory.evaluator.ascendc_sandbox import collect_sandbox_artifacts
 from polar.trajectory.models import EvaluatorSpec, Trajectory
 from polar.trajectory.registry import default_evaluator_registry
 
@@ -218,6 +222,25 @@ def test_lazy_refresh_runtime_skips_run_stage_eval_prewarm(tmp_path: Path) -> No
     assert prewarm_calls == []
     assert managed.agent_result is not None
     assert managed.postrun_steps == [ExecInput(command="postrun-cleanup")]
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_ascendc_sandbox_honors_lazy_refresh(lazy: bool) -> None:
+    request = _request(lazy=lazy)
+    evaluator = request.evaluator.model_copy(update={"strategy": "ascendc_sandbox"})
+    request = request.model_copy(update={"evaluator": evaluator})
+    assert GatewayNodeManager._use_lazy_eval_runtime(request) is lazy
+
+
+def test_sandbox_artifacts_reject_incomplete_download(tmp_path: Path) -> None:
+    sandbox = AsyncMock()
+    runtime = FakeRuntime("agent", [], tmp_path)
+    result = (tmp_path / "sources", tmp_path / "logs", [], ["kernel.cpp"])
+    sandbox.collect_artifacts.return_value = (*result, "")
+    assert asyncio.run(collect_sandbox_artifacts(sandbox, runtime, WORKDIR, OP, tmp_path)) == result[0]
+    sandbox.collect_artifacts.return_value = (*result, "download failed")
+    with pytest.raises(RuntimeError, match="infra failure: download failed"):
+        asyncio.run(collect_sandbox_artifacts(sandbox, runtime, WORKDIR, OP, tmp_path))
 
 
 def test_non_lazy_refresh_runtime_still_prewarms_during_run(tmp_path: Path) -> None:

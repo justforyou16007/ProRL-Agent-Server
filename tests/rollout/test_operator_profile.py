@@ -9,6 +9,29 @@ from polar.rollout.models import OperatorSample, OperatorSampleRequest
 from polar.rollout.operator_profile import expand_operator_sample_request
 
 
+def test_operator_profile_leaves_container_id_for_rest_client() -> None:
+    from polar.config import RolloutServiceConfig
+
+    rollout = RolloutServiceConfig(
+        default_operator_profile="ascendc",
+        operator_profiles={"ascendc": {
+            "agent": {"harness": "claude_code"},
+            "runtime": {
+                "backend": "remote_ssh",
+                "image": "sandbox:v1",
+                "kwargs": {
+                    "ascendc_sandbox": {"op_name": "{op_name}"},
+                    "rest_api": {"status_path": "/containers/{container_id}/status"},
+                },
+            },
+        }},
+    )
+    request = OperatorSampleRequest(task_id="t", instruction="test", sample=OperatorSample(op_name="Add"))
+    kwargs = expand_operator_sample_request(request, rollout).runtime.kwargs
+    assert kwargs["ascendc_sandbox"]["op_name"] == "Add"
+    assert kwargs["rest_api"]["status_path"] == "/containers/{container_id}/status"
+
+
 def test_operator_profile_expands_thin_request_to_task_request(tmp_path) -> None:
     task = tmp_path / "op.py"
     task.write_text("task")
@@ -26,7 +49,7 @@ rollout:
         image: sandbox:v1
         prepare:
           - type: upload_file
-            source: "{tmp_path}/{{op_name}}.py"
+            source: "{tmp_path.as_posix()}/{{op_name}}.py"
             target: "/work/src/{{op_name}}.py"
       agent:
         harness: claude_code
@@ -71,7 +94,7 @@ gateway:
     assert task_request.num_samples == 2
     assert task_request.timeout_seconds == 123
     assert task_request.runtime is not None
-    assert task_request.runtime.prepare[0].source == f"{tmp_path}/op.py"
+    assert task_request.runtime.prepare[0].source == f"{tmp_path.as_posix()}/op.py"
     assert task_request.agent.harness == "claude_code"
     assert task_request.evaluator is not None
     assert task_request.evaluator.config["op_name"] == "op"
@@ -154,7 +177,7 @@ gateway:
   nodes:
     - id: n1
       public_url: http://127.0.0.1:8100
-""".strip().format(cache_dir=tmp_path / "task_cache", op_name="{op_name}")
+""".strip().format(cache_dir=(tmp_path / "task_cache").as_posix(), op_name="{op_name}")
     )
     rollout = TopologyConfig.load(topology_path).rollout
     source = "class Model: pass\n"
@@ -217,7 +240,7 @@ gateway:
   nodes:
     - id: n1
       public_url: http://127.0.0.1:8100
-""".strip().format(cache_dir=tmp_path / "task_cache", op_name="{op_name}")
+""".strip().format(cache_dir=(tmp_path / "task_cache").as_posix(), op_name="{op_name}")
     )
     rollout = TopologyConfig.load(topology_path).rollout
     source = "class Model: pass\n"

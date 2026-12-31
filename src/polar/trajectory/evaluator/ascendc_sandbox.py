@@ -84,6 +84,18 @@ def _resolve_task_dir(
     )
 
 
+async def collect_sandbox_artifacts(
+    sandbox: Any, runtime: BaseRuntime, workdir: str, task: Any, dest_dir: Path
+) -> Path:
+    """Never grade a partial download as an unsuccessful submission."""
+    artifacts, _, _, _, collect_error = await sandbox.collect_artifacts(
+        runtime, workdir, task, dest_dir
+    )
+    if collect_error:
+        raise RuntimeError(f"ascendc_sandbox infra failure: {collect_error}")
+    return artifacts
+
+
 class AscendcSandboxEvaluator(BaseTrajectoryEvaluator):
     """Trajectory evaluator delegating source collection and verification to ``ascendc_sandbox``."""
 
@@ -145,7 +157,8 @@ class AscendcSandboxEvaluator(BaseTrajectoryEvaluator):
                     "ascendc_sandbox infra failure: live agent runtime or pre-collected "
                     "sandbox_artifacts_dir is required"
                 )
-            collected_artifacts_dir, _, _ = await sandbox.collect_artifacts(
+            collected_artifacts_dir = await collect_sandbox_artifacts(
+                sandbox,
                 source,
                 self.workdir,
                 task,

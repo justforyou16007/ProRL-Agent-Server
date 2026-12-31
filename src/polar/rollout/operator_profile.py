@@ -176,6 +176,8 @@ def _build_context(
         "instruction": request.instruction,
         "num_samples": request.num_samples,
         "op_name": request.sample.op_name,
+        # The REST client fills this placeholder after allocating a container.
+        "container_id": "{container_id}",
         "profile_name": profile_name,
         "profile": profile,
         "sample": sample,
